@@ -10,6 +10,7 @@ It is a fork of **[Apollo](https://github.com/ClassicOldSong/Apollo)** by Classi
 - **Encrypted microphone (AES-GCM).** Microphone packets must be authenticated and encrypted, with a counter nonce and a replay window. Plaintext and older CBC microphone packets are refused.
 - **Fast start on virtual displays.** If Windows desktop capture loses access while the display itself is unchanged, only the capture is re-created, not the whole capture and encoder pipeline. The first frame of a new capture is always used. This fixes 10–60 s of black screen (cursor only) at stream start, seen with the virtual display in a GPU-partitioned Hyper-V VM.
 - **AMD RDNA4 fix.** It is built against FFmpeg 8.0, which fixes the AMF encoder probe hang on RX 9000-series GPUs ([ClassicOldSong/Apollo#1588](https://github.com/ClassicOldSong/Apollo/issues/1588)).
+- **Global commands for built-in apps.** The global prep and pause/resume commands (`global_prep_cmd`, `global_state_cmd`) also run for the built-in *Virtual Display* app, as they do for apps in `apps.json`.
 - **Installer fixes.**
   - ViGEmBus (controllers) installs silently, with no extra window or reboot prompt.
   - The SudoVDA virtual display driver installs from a local build.
