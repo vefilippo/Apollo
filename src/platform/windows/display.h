@@ -286,7 +286,11 @@ namespace platf::dxgi {
   class duplication_t {
   public:
     dup_t dup;
+    display_base_t *display {};  ///< Owning display; used for reinit diagnostics and re-duplication.
+    std::string init_state;  ///< describe_capture_state() at init, to detect desktop/mode/session changes.
     bool has_frame {};
+    bool first_frame_pending {};  ///< No frame acquired yet from the current IDXGIOutputDuplication.
+    bool frame_is_first {};  ///< The frame from the last successful next_frame() is the first one of its duplication.
     std::chrono::steady_clock::time_point last_protected_content_warning_time {};
 
     int init(display_base_t *display, const ::video::config_t &config);
@@ -295,6 +299,10 @@ namespace platf::dxgi {
     capture_e release_frame();
 
     ~duplication_t();
+
+  private:
+    HRESULT duplicate_output();
+    capture_e try_reduplicate(DXGI_OUTDUPL_FRAME_INFO &frame_info, std::chrono::milliseconds timeout, resource_t::pointer *res_p, const char *source);
   };
 
   /**

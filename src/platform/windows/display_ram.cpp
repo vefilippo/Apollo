@@ -181,7 +181,8 @@ namespace platf::dxgi {
     }
 
     const bool mouse_update_flag = frame_info.LastMouseUpdateTime.QuadPart != 0 || frame_info.PointerShapeBufferSize > 0;
-    const bool frame_update_flag = frame_info.AccumulatedFrames != 0 || frame_info.LastPresentTime.QuadPart != 0;
+    // See display_vram.cpp: the first frame of a new duplication carries the whole desktop
+    const bool frame_update_flag = frame_info.AccumulatedFrames != 0 || frame_info.LastPresentTime.QuadPart != 0 || (dup.frame_is_first && res);
     const bool update_flag = mouse_update_flag || frame_update_flag;
 
     if (!update_flag) {

@@ -4,6 +4,9 @@
  */
 // standard includes
 #include <cmath>
+#include <mutex>
+#include <sstream>
+#include <string_view>
 #include <thread>
 
 // platform includes
@@ -39,6 +42,118 @@ namespace platf {
   using namespace std::literals;
 }
 
+namespace {
+  /**
+   * @brief Info-level log line rate-limited per call site (used for capture reinit/recovery reasons).
+   * @details The capture backend is torn down and rebuilt on every reinit, so the
+   *          limiter state is static. At most one line per site every 500 ms; lines
+   *          that were dropped are counted and reported on the next one.
+   */
+  struct rate_limited_log_t {
+    const char *prefix;
+    std::mutex mtx {};
+    std::chrono::steady_clock::time_point last_log {};
+    unsigned suppressed = 0;
+
+    void log(std::string_view reason) {
+      log_with([&]() {
+        return std::string(reason);
+      });
+    }
+
+    /**
+     * @brief Like log(), but only builds the (possibly expensive) reason when it will be printed.
+     */
+    template<class F>
+    void log_with(F &&make_reason) {
+      std::lock_guard lg {mtx};
+      auto now = std::chrono::steady_clock::now();
+      if (now - last_log < std::chrono::milliseconds(500)) {
+        ++suppressed;
+        return;
+      }
+      std::string reason = make_reason();
+      if (suppressed) {
+        BOOST_LOG(info) << prefix << reason << " (" << suppressed << " more since last report)";
+      } else {
+        BOOST_LOG(info) << prefix << reason;
+      }
+      last_log = now;
+      suppressed = 0;
+    }
+  };
+
+  rate_limited_log_t next_frame_reinit_log {"Capture reinit: "};
+  rate_limited_log_t release_frame_reinit_log {"Capture reinit: "};
+  rate_limited_log_t factory_not_current_reinit_log {"Capture reinit: "};
+  rate_limited_log_t reduplicate_ok_log {"Capture: "};
+
+  std::string desktop_name(HDESK desk) {
+    if (!desk) {
+      return "<null>";
+    }
+    wchar_t name[256] {};
+    if (!GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name) - sizeof(wchar_t), nullptr)) {
+      return "<err " + std::to_string(GetLastError()) + '>';
+    }
+    return platf::to_utf8(name);
+  }
+
+  /**
+   * @brief Describe desktop, output mode and session state, to tell a desktop switch from a mode change.
+   */
+  std::string describe_capture_state(platf::dxgi::display_base_t *display) {
+    std::ostringstream ss;
+
+    // Input desktop vs. this thread's desktop
+    HDESK input = OpenInputDesktop(0, FALSE, GENERIC_READ);
+    std::string input_name = input ? desktop_name(input) : "<OpenInputDesktop err " + std::to_string(GetLastError()) + '>';
+    if (input) {
+      CloseDesktop(input);
+    }
+    std::string thread_name = desktop_name(GetThreadDesktop(GetCurrentThreadId()));
+    ss << "input desktop=" << input_name << ", thread desktop=" << thread_name
+       << (input_name == thread_name ? " (same)" : " (DIFFERENT)");
+
+    // Output mode
+    if (display && display->output) {
+      DXGI_OUTPUT_DESC desc {};
+      if (SUCCEEDED(display->output->GetDesc(&desc))) {
+        const auto &r = desc.DesktopCoordinates;
+        ss << "; output " << platf::to_utf8(desc.DeviceName)
+           << " attached=" << (desc.AttachedToDesktop ? "yes" : "no")
+           << " coords=(" << r.left << ',' << r.top << ")-(" << r.right << ',' << r.bottom << ')';
+
+        DEVMODEW dm {};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsExW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &dm, 0)) {
+          ss << " mode=" << dm.dmPelsWidth << 'x' << dm.dmPelsHeight << '@' << dm.dmDisplayFrequency
+             << "Hz bpp=" << dm.dmBitsPerPel << " orientation=" << dm.dmDisplayOrientation;
+        } else {
+          ss << " mode=<EnumDisplaySettingsExW failed>";
+        }
+      } else {
+        ss << "; output GetDesc failed";
+      }
+    } else {
+      ss << "; output unknown";
+    }
+
+    // Session / console
+    DWORD own_session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &own_session);
+    DWORD console_session = WTSGetActiveConsoleSessionId();
+    ss << "; session=" << own_session << " console session=";
+    if (console_session == 0xFFFFFFFF) {
+      ss << "<none>";
+    } else {
+      ss << console_session;
+    }
+
+    return ss.str();
+  }
+}  // namespace
+
 namespace platf::dxgi {
 
   /**
@@ -46,6 +161,8 @@ namespace platf::dxgi {
    */
   int duplication_t::init(display_base_t *display, const ::video::config_t &config) {
     HRESULT status;
+
+    this->display = display;
 
     // Capture format will be determined from the first call to AcquireNextFrame()
     display->capture_format = DXGI_FORMAT_UNKNOWN;
@@ -121,11 +238,101 @@ namespace platf::dxgi {
     BOOST_LOG(info) << "Display refresh rate [" << display_refresh_rate_decimal << "Hz]";
     BOOST_LOG(info) << "Requested frame rate [" << display->client_frame_rate << "fps]";
     display->display_refresh_rate_rounded = lround(display_refresh_rate_decimal);
+
+    init_state = describe_capture_state(display);
+    first_frame_pending = true;
     return 0;
+  }
+
+  HRESULT duplication_t::duplicate_output() {
+    // Same device and output as init(): only the IDXGIOutputDuplication is recreated.
+    syncThreadDesktop();
+
+    dxgi::output5_t output5 {};
+    if (SUCCEEDED(display->output->QueryInterface(IID_IDXGIOutput5, (void **) &output5))) {
+      auto supported_formats = display->get_supported_capture_formats();
+      return output5->DuplicateOutput1((IUnknown *) display->device.get(), 0, supported_formats.size(), supported_formats.data(), &dup);
+    }
+
+    dxgi::output1_t output1 {};
+    HRESULT status = display->output->QueryInterface(IID_IDXGIOutput1, (void **) &output1);
+    if (FAILED(status)) {
+      return status;
+    }
+    return output1->DuplicateOutput((IUnknown *) display->device.get(), &dup);
+  }
+
+  capture_e duplication_t::try_reduplicate(DXGI_OUTDUPL_FRAME_INFO &frame_info, std::chrono::milliseconds timeout, resource_t::pointer *res_p, const char *source) {
+    // DXGI_ERROR_ACCESS_LOST with nothing else changed: recreate only the duplication on the
+    // same D3D11 device before falling back to a full reinit. A full reinit also recreates the
+    // devices (and possibly the encoder), and on some setups (e.g. an indirect display on a
+    // GPU-P adapter right after boot) that keeps invalidating the next duplication, so capture
+    // can stay black for a minute or more. Re-duplicating lets the burst of losses die out.
+    if (!display) {
+      return capture_e::reinit;
+    }
+    if (!display->factory->IsCurrent()) {
+      BOOST_LOG(debug) << "Capture: ACCESS_LOST from "sv << source << ", DXGI factory no longer current; full reinit"sv;
+      return capture_e::reinit;
+    }
+    auto state = describe_capture_state(display);
+    if (state != init_state) {
+      BOOST_LOG(info) << "Capture: ACCESS_LOST from "sv << source << ", display state changed; full reinit. Was: "sv << init_state << " Now: "sv << state;
+      return capture_e::reinit;
+    }
+
+    static constexpr std::chrono::milliseconds backoff[] {50ms, 100ms, 200ms, 200ms, 200ms};
+    for (int n = 0; n < (int) std::size(backoff); ++n) {
+      has_frame = false;
+      dup.reset();
+      std::this_thread::sleep_for(backoff[n]);
+
+      auto status = duplicate_output();
+      if (FAILED(status)) {
+        BOOST_LOG(debug) << "Capture: re-duplicating output after ACCESS_LOST from "sv << source << " (try "sv << n + 1 << ") failed [0x"sv << util::hex(status).to_string_view() << ']';
+        continue;
+      }
+
+      status = dup->AcquireNextFrame(timeout.count(), &frame_info, res_p);
+      switch (status) {
+        case S_OK:
+        case DXGI_ERROR_WAIT_TIMEOUT:
+          reduplicate_ok_log.log_with([&]() {
+            return "recovered from DXGI_ERROR_ACCESS_LOST ("s + source + ") by re-duplicating the output, try " + std::to_string(n + 1);
+          });
+          if (status == DXGI_ERROR_WAIT_TIMEOUT) {
+            first_frame_pending = true;
+            return capture_e::timeout;
+          }
+          has_frame = true;
+          first_frame_pending = false;
+          frame_is_first = true;
+          return capture_e::ok;
+        case DXGI_ERROR_ACCESS_LOST:
+          BOOST_LOG(debug) << "Capture: re-duplicated output after ACCESS_LOST from "sv << source << " (try "sv << n + 1 << "), but lost access again"sv;
+          continue;
+        default:
+          BOOST_LOG(info) << "Capture: re-duplicated output after ACCESS_LOST, but AcquireNextFrame failed [0x"sv << util::hex(status).to_string_view() << "]; full reinit"sv;
+          dup.reset();
+          return capture_e::reinit;
+      }
+    }
+
+    BOOST_LOG(info) << "Capture: re-duplicating the output after ACCESS_LOST gave up after "sv << std::size(backoff) << " tries; full reinit"sv;
+    dup.reset();
+    return capture_e::reinit;
   }
 
   capture_e duplication_t::next_frame(DXGI_OUTDUPL_FRAME_INFO &frame_info, std::chrono::milliseconds timeout, resource_t::pointer *res_p) {
     auto capture_status = release_frame();
+    if (capture_status == capture_e::reinit) {
+      // release_frame() only asks for reinit on DXGI_ERROR_ACCESS_LOST
+      capture_status = try_reduplicate(frame_info, timeout, res_p, "ReleaseFrame");
+      if (capture_status == capture_e::reinit) {
+        release_frame_reinit_log.log("ReleaseFrame returned DXGI_ERROR_ACCESS_LOST [0x887A0026]");
+      }
+      return capture_status;
+    }
     if (capture_status != capture_e::ok) {
       return capture_status;
     }
@@ -143,12 +350,29 @@ namespace platf::dxgi {
         }
 
         has_frame = true;
+        frame_is_first = first_frame_pending;
+        first_frame_pending = false;
         return capture_e::ok;
       case DXGI_ERROR_WAIT_TIMEOUT:
         return capture_e::timeout;
-      case WAIT_ABANDONED:
       case DXGI_ERROR_ACCESS_LOST:
+        {
+          auto retry_status = try_reduplicate(frame_info, timeout, res_p, "AcquireNextFrame");
+          if (retry_status != capture_e::reinit) {
+            return retry_status;
+          }
+        }
+        [[fallthrough]];
+      case WAIT_ABANDONED:
       case DXGI_ERROR_ACCESS_DENIED:
+        {
+          const char *name = status == WAIT_ABANDONED   ? "WAIT_ABANDONED" :
+                             status == DXGI_ERROR_ACCESS_LOST ? "DXGI_ERROR_ACCESS_LOST" :
+                                                               "DXGI_ERROR_ACCESS_DENIED";
+          next_frame_reinit_log.log_with([&]() {
+            return "AcquireNextFrame returned "s + name + " [0x" + std::string(util::hex(status).to_string_view()) + "]: " + describe_capture_state(display);
+          });
+        }
         return capture_e::reinit;
       default:
         BOOST_LOG(error) << "Couldn't acquire next frame [0x"sv << util::hex(status).to_string_view();
@@ -180,6 +404,7 @@ namespace platf::dxgi {
         return capture_e::ok;
 
       case DXGI_ERROR_ACCESS_LOST:
+        // Logged by next_frame() once re-duplication has been tried
         return capture_e::reinit;
 
       default:
@@ -233,6 +458,7 @@ namespace platf::dxgi {
       // display or GPU changes. We should reinit to examine the updated state of
       // the display subsystem. It is recommended to call this once per frame.
       if (!factory->IsCurrent()) {
+        factory_not_current_reinit_log.log("DXGI factory is no longer current (display/adapter/HDR configuration changed)");
         return platf::capture_e::reinit;
       }
 
