@@ -128,8 +128,8 @@
   },
   "client_card": {
     "clients": "Clients",
-    "clients_desc": "Clients that are specifically tuned to work the best with Apollo",
-    "generic_moonlight_clients_desc": "Generic Moonlight clients are still usable with Apollo."
+    "clients_desc": "Clients that work best with this build. Only Pheme sends your microphone to the host.",
+    "generic_moonlight_clients_desc": "Artemis and other Moonlight clients still work for video, audio and input, but don't send the microphone."
   },
   "config": {
     "adapter_name": "Adapter Name",
@@ -187,10 +187,10 @@
     "mic_backend_auto": "Steam Streaming Microphone",
     "mic_backend_apollo_virtual_mic": "Steam Streaming Microphone",
     "mic_backend_legacy_device": "Steam Streaming Microphone",
-    "mic_backend_desc_windows": "Windows microphone passthrough uses Steam Streaming Microphone. Apollo writes to \"Speakers (Steam Streaming Microphone)\", and host apps should use \"Microphone (Steam Streaming Microphone)\".",
+    "mic_backend_desc_windows": "Apollo writes the client microphone to \"Speakers (Steam Streaming Microphone)\". In your game or voice app, select \"Microphone (Steam Streaming Microphone)\". If the voice sounds loud and distorted, lower that microphone's level in Windows Sound settings: 100% is +30 dB of gain, about 53% is 0 dB.",
     "mic_device_desc_linux": "The virtual sink that should receive redirected client microphone audio. Apollo writes decoded mic audio into this sink; applications should then capture the sink's monitor source. Leave blank to disable microphone redirection on Linux.",
     "mic_device_desc_macos": "The virtual microphone or loopback device that should receive redirected client microphone audio. Use a BlackHole or Loopback-style device name. Leave blank to disable microphone redirection on macOS.",
-    "mic_device_desc_windows": "Unused on Windows. Apollo Mic auto-detects the Steam Streaming Microphone render endpoint instead of using a manually selected playback device.",
+    "mic_device_desc_windows": "Not used on Windows: Apollo finds the Steam Streaming Microphone playback endpoint automatically.",
     "mic_device_placeholder_macos": "BlackHole 2ch",
     "mic_device_placeholder_windows": "Not used on Windows",
     "av1_mode": "AV1 Support",
@@ -334,7 +334,7 @@
     "lan_encryption_mode_2": "Required for all clients",
     "lan_encryption_mode_desc": "This determines when encryption will be used when streaming over your local network. Encryption can reduce streaming performance, particularly on less powerful hosts and clients.",
     "legacy_ordering": "App ordering for legacy clients",
-    "legacy_ordering_desc": "Enable ordering support workaround for legacy clients. Can cause issues with clients or scripts that can't handle UTF8 correctly. Artemis clients support this by default.",
+    "legacy_ordering_desc": "Enable ordering support workaround for legacy clients. Can cause issues with clients or scripts that can't handle UTF8 correctly. Artemis and Pheme clients support this by default.",
     "limit_framerate": "Limit capture framerate",
     "limit_framerate_desc": "Limit the framerate being captured to client requested framerate. May not run at full framerate if vsync is enabled and display refreshrate does not match requested framerate. Could cause lag on some clients if disabled.",
     "locale": "Locale",
@@ -434,7 +434,7 @@
     "stream_audio": "Stream Audio",
     "stream_audio_desc": "Whether to stream audio or not. Disabling this can be useful for streaming headless displays as second monitors.",
     "stream_mic": "Enable Microphone Passthrough",
-    "stream_mic_desc": "Allow Apollo to receive client microphone audio and send it to the host microphone backend.",
+    "stream_mic_desc": "Receive the microphone from Pheme clients and play it into the Steam Streaming Microphone driver (needs Steam). Microphone packets must be encrypted (AES-GCM); unencrypted microphone audio from older clients is refused.",
     "sunshine_name": "Server Name",
     "sunshine_name_desc": "The name displayed by Moonlight. If not specified, the PC's hostname is used",
     "sw_preset": "SW Presets",
@@ -481,15 +481,17 @@
     "save_password": "Remember Password"
   },
   "index": {
-    "description": "Apollo is a self-hosted game stream host for Moonlight.",
+    "description": "Apollo is a self-hosted game stream host for Moonlight, with microphone passthrough for Pheme clients.",
+    "dev_build": "This is a development build, not a published release. The latest release is:",
     "download": "Download",
+    "new_release": "A new release of this build is available!",
     "installed_version_not_stable": "You are running a pre-release version of Apollo. You may experience bugs or other issues. Please report any issues you encounter. Thank you for helping to make Apollo a better software!",
     "loading_latest": "Loading latest release...",
     "new_pre_release": "A new Pre-Release Version is Available!",
     "new_stable": "A new Stable Version is Available!",
     "startup_errors": "<b>Attention!</b> Apollo detected these errors during startup. We <b>STRONGLY RECOMMEND</b> fixing them before streaming.",
     "version_dirty": "Thank you for helping to make Apollo a better software!",
-    "version_latest": "You are running the latest version of Apollo",
+    "version_latest": "You are running the latest release of this build",
     "welcome": "Hello, Apollo!"
   },
   "navbar": {
@@ -554,7 +556,7 @@
     "otp_expired": "EXPIRED",
     "otp_expired_msg": "OTP expired. Please request a new one.",
     "otp_success": "PIN request success, the PIN is available within 3 minutes.",
-    "otp_msg": "OTP pairing is only available for the latest Artemis clients. Please use legacy pairing method for other clients.",
+    "otp_msg": "OTP pairing is only available for the latest Artemis and Pheme clients. Please use legacy pairing method for other clients.",
     "otp_pair_now": "PIN generated successfully, do you want to pair now?",
     "device_management": "Device Management",
     "device_management_desc": "Manage your paired devices and their permissions.",
@@ -568,7 +570,9 @@
     "unpair_single_unknown": "Unknown Client"
   },
   "resource_card": {
+    "about_this_build": "About this build",
     "github_discussions": "GitHub Discussions",
+    "github_issues": "Report a problem",
     "github_wiki": "GitHub WiKi",
     "github_stuttering_clinic": "Stuttering Clinic",
     "legal": "Legal",

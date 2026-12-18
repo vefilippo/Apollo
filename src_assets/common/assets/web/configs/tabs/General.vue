@@ -221,13 +221,8 @@ onMounted(() => {
               default="true"
     ></Checkbox>
 
-    <!-- Notify Pre-Releases -->
-    <Checkbox class="mb-3"
-              id="notify_pre_releases"
-              locale-prefix="config"
-              v-model="config.notify_pre_releases"
-              default="false"
-    ></Checkbox>
+    <!-- Notify Pre-Releases: not shown. This build announces every release from
+         vefilippo/Apollo on the home page, whether or not it is marked as a pre-release. -->
 
     <!-- Enable system tray -->
     <Checkbox class="mb-3"

@@ -111,7 +111,7 @@ const validateFallbackMode = (event) => {
               id="stream_mic"
               locale-prefix="config"
               v-model="config.stream_mic"
-              default="false"
+              default="true"
     ></Checkbox>
 
     <div class="mb-3" v-if="platform === 'windows'">

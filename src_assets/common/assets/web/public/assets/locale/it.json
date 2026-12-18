@@ -263,6 +263,9 @@
     "native_pen_touch_desc": "Se abilitato, Apollo passerà direttamente gli eventi nativi della penna/touch dal client Moonlight. Può essere utile disabilitarlo per le applicazioni più vecchie senza supporto nativo della penna/touch.",
     "notify_pre_releases": "Notifiche Pre-Rilascio",
     "notify_pre_releases_desc": "Indica se notificare o meno le nuove versioni pre-rilascio di Apollo",
+    "stream_mic": "Abilita il passthrough del microfono",
+    "stream_mic_desc": "Ricevi il microfono dai client Pheme e riproducilo nel driver Steam Streaming Microphone (serve Steam). I pacchetti del microfono devono essere cifrati (AES-GCM); l'audio del microfono non cifrato dei client più vecchi viene rifiutato.",
+    "mic_backend_desc_windows": "Apollo scrive il microfono del client su \"Speakers (Steam Streaming Microphone)\". Nel gioco o nell'app vocale seleziona \"Microphone (Steam Streaming Microphone)\". Se la voce è troppo forte e distorta, abbassa il livello di quel microfono nelle impostazioni audio di Windows: 100% corrisponde a +30 dB di guadagno, circa 53% a 0 dB.",
     "nvenc_h264_cavlc": "Preferisci CAVLC a CABAC in H.264",
     "nvenc_h264_cavlc_desc": "La forma più semplice di codifica dell'entropia. CAVLC ha bisogno di circa il 10% di bitrate in più per la stessa qualità. Rilevante solo per i dispositivi di decodifica molto vecchi.",
     "nvenc_latency_over_power": "Prioritizza una latenza di codifica più bassa rispetto al risparmio energetico",
@@ -365,16 +368,23 @@
     "wan_encryption_mode_2": "Obbligatorio per tutti i client",
     "wan_encryption_mode_desc": "Questo determina quando la crittografia sarà utilizzata durante lo streaming su Internet. La crittografia può ridurre le prestazioni di streaming, in particolare su host e client meno potenti."
   },
+  "client_card": {
+    "clients": "Client",
+    "clients_desc": "I client che funzionano meglio con questa build. Solo Pheme invia il tuo microfono all'host.",
+    "generic_moonlight_clients_desc": "Artemis e gli altri client Moonlight funzionano per video, audio e input, ma non inviano il microfono."
+  },
   "index": {
-    "description": "Apollo è una piattaforma autonoma di game stream per Moonlight.",
+    "description": "Apollo è un host di game streaming self-hosted per Moonlight, con il microfono inoltrato dai client Pheme.",
+    "dev_build": "Questa è una build di sviluppo, non una release pubblicata. L'ultima release è:",
     "download": "Download",
+    "new_release": "È disponibile una nuova release di questa build!",
     "installed_version_not_stable": "Stai eseguendo una versione in anteprima di Apollo. Potresti riscontrare bug o altri problemi. Si prega di segnalare eventuali problemi incontrati. Grazie per aver contribuito a rendere Apollo un software migliore!",
     "loading_latest": "Caricamento dell'ultima versione...",
     "new_pre_release": "Una nuova versione pre-rilascio è disponibile!",
     "new_stable": "Una nuova versione Stabile è disponibile!",
     "startup_errors": "<b>Attenzione!</b> Apollo ha rilevato questi errori durante l'avvio. Ti <b>raccomandamo vivamente </b> di risolverli prima dello streaming.",
     "version_dirty": "Grazie per aver contribuito a rendere Apollo un software migliore!",
-    "version_latest": "Stai eseguendo l'ultima versione di Apollo",
+    "version_latest": "Stai usando l'ultima release di questa build",
     "welcome": "Ciao, Apollo!"
   },
   "navbar": {
@@ -406,7 +416,9 @@
     "warning_msg": "Assicurati di avere accesso al client con cui stai accoppiando. Questo software può dare il controllo totale al tuo computer, quindi fai attenzione!"
   },
   "resource_card": {
+    "about_this_build": "Informazioni su questa build",
     "github_discussions": "Discussioni di GitHub",
+    "github_issues": "Segnala un problema",
     "legal": "Info legali",
     "legal_desc": "Continuando a utilizzare questo software si accettano i termini e le condizioni riportati nei seguenti documenti.",
     "license": "Licenza",

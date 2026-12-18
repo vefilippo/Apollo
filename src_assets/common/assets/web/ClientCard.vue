@@ -21,22 +21,16 @@
 <script setup>
     const clients = [
         {
+            platform: 'Windows / macOS',
+            icon: 'fa-solid fa-desktop',
+            name: 'Pheme',
+            link: 'https://github.com/vefilippo/pheme/releases'
+        },
+        {
             platform: 'Android',
             icon: 'fa-brands fa-android',
-            name: 'Artemis',
-            link: 'https://github.com/ClassicOldSong/moonlight-android'
-        },
-        {
-            platform: 'iOS',
-            icon: 'fa-brands fa-apple',
-            name: 'Coming soon...',
-            link: ''
-        },
-        {
-            platform: 'Desktop',
-            icon: 'fa-solid fa-desktop',
-            name: 'Coming soon...',
-            link: ''
+            name: 'Pheme',
+            link: 'https://github.com/vefilippo/pheme-android/releases'
         }
     ]
 

@@ -29,39 +29,19 @@
         <div v-if="loading">
           {{ $t('index.loading_latest') }}
         </div>
-        <div class="alert alert-success" v-if="buildVersionIsDirty">
-          {{ $t('index.version_dirty') }} 🌇
+        <div class="alert alert-success" v-if="updateState === 'latest'">
+          {{ $t('index.version_latest') }} ({{ latestRelease.tag_name }})
         </div>
-        <div class="alert alert-info" v-if="installedVersionNotStable">
-          {{ $t('index.installed_version_not_stable') }}
-        </div>
-        <div v-else-if="(!preReleaseBuildAvailable || !notifyPreReleases) && !stableBuildAvailable && !buildVersionIsDirty">
-          <div class="alert alert-success">
-            {{ $t('index.version_latest') }}
-          </div>
-        </div>
-        <div v-if="notifyPreReleases && preReleaseBuildAvailable">
-          <div class="alert alert-warning">
+        <div v-if="updateState === 'update' || updateState === 'dev'">
+          <div class="alert" :class="updateState === 'update' ? 'alert-warning' : 'alert-info'">
             <div class="d-flex justify-content-between">
               <div class="my-2">
-                <p>{{ $t('index.new_pre_release') }}</p>
+                <p>{{ updateState === 'update' ? $t('index.new_release') : $t('index.dev_build') }}</p>
               </div>
-              <a class="btn btn-success m-1" :href="preReleaseVersion.release.html_url" target="_blank">{{ $t('index.download') }}</a>
+              <a class="btn btn-success m-1" :href="latestRelease.html_url" target="_blank">{{ $t('index.download') }}</a>
             </div>
-            <pre><b>{{preReleaseVersion.release.name}}</b></pre>
-            <pre>{{preReleaseVersion.release.body}}</pre>
-          </div>
-        </div>
-        <div v-if="stableBuildAvailable">
-          <div class="alert alert-warning">
-            <div class="d-flex justify-content-between">
-              <div class="my-2">
-                <p>{{ $t('index.new_stable') }}</p>
-              </div>
-              <a class="btn btn-success m-1" :href="githubVersion.release.html_url" target="_blank">{{ $t('index.download') }}</a>
-            </div>
-            <h3>{{githubVersion.release.name}}</h3>
-            <pre>{{githubVersion.release.body}}</pre>
+            <h3>{{latestRelease.name}}</h3>
+            <pre>{{latestRelease.body}}</pre>
           </div>
         </div>
       </div>
@@ -92,9 +72,8 @@
     data() {
       return {
         version: null,
-        githubVersion: null,
-        notifyPreReleases: false,
-        preReleaseVersion: null,
+        latestRelease: null,
+        updateState: null,
         loading: true,
         logs: null,
       }
@@ -102,15 +81,9 @@
     async created() {
       try {
         let config = await fetch("./api/config").then((r) => r.json());
-        this.notifyPreReleases = config.notify_pre_releases;
         this.version = new ApolloVersion(null, config.version);
         console.log("Version: ", this.version.version)
-        this.githubVersion = new ApolloVersion(await fetch("https://api.github.com/repos/ClassicOldSong/Apollo/releases/latest").then((r) => r.json()), null);
-        console.log("GitHub Version: ", this.githubVersion.version)
-        if (this.githubVersion) {
-          this.preReleaseVersion = new ApolloVersion((await fetch("https://api.github.com/repos/ClassicOldSong/Apollo/releases").then((r) => r.json())).find(release => release.prerelease), null);
-          console.log("Pre-Release Version: ", this.preReleaseVersion.version)
-        }
+        await this.checkForUpdate();
       } catch (e) {
         console.error(e);
       }
@@ -121,29 +94,47 @@
       }
       this.loading = false;
     },
+    methods: {
+      /**
+       * Compare the installed build with the newest release of this build (vefilippo/Apollo).
+       * Versions are 0.4.6.<commit>, and every release is 0.4.6, so the commits are compared
+       * on GitHub instead of the version numbers. All releases count, pre-releases included.
+       */
+      async checkForUpdate() {
+        const releases = await fetch("https://api.github.com/repos/vefilippo/Apollo/releases?per_page=20").then((r) => r.json());
+        const latest = Array.isArray(releases) ? releases.find((release) => !release.draft) : null;
+        if (!latest) {
+          return;
+        }
+        this.latestRelease = latest;
+
+        const parts = (this.version.version || "").split(".");
+        const commit = parts[3];
+        const dirty = parts.length > 4;
+        if (!commit || !/^[0-9a-f]{7,40}$/.test(commit)) {
+          this.updateState = "dev";
+          return;
+        }
+
+        const compare = await fetch(`https://api.github.com/repos/vefilippo/Apollo/compare/${commit}...${latest.tag_name}`)
+          .then((r) => r.ok ? r.json() : null)
+          .catch(() => null);
+        if (!compare) {
+          // The installed commit isn't on GitHub: a local build
+          this.updateState = "dev";
+        } else if (compare.status === "identical") {
+          this.updateState = dirty ? "dev" : "latest";
+        } else if (compare.status === "ahead" || compare.status === "diverged") {
+          // The release has commits the installed build doesn't
+          this.updateState = "update";
+        } else {
+          // "behind": the installed build is newer than the latest release
+          this.updateState = "dev";
+        }
+        console.log("Latest release: ", latest.tag_name, "compare: ", compare && compare.status)
+      }
+    },
     computed: {
-      installedVersionNotStable() {
-        if (!this.githubVersion || !this.version) {
-          return false;
-        }
-        return this.version.isGreater(this.githubVersion);
-      },
-      stableBuildAvailable() {
-        if (!this.githubVersion || !this.version) {
-          return false;
-        }
-        return this.githubVersion.isGreater(this.version);
-      },
-      preReleaseBuildAvailable() {
-        if (!this.preReleaseVersion || !this.githubVersion || !this.version) {
-          return false;
-        }
-        return this.preReleaseVersion.isGreater(this.version, true) && this.preReleaseVersion.isGreater(this.githubVersion, true);
-      },
-      buildVersionIsDirty() {
-        return this.version.version?.split(".").length === 5 &&
-          this.version.version.indexOf("dirty") !== -1
-      },
       /** Parse the text errors, calculating the text, the timestamp and the level */
       fancyLogs() {
         if (!this.logs) return [];
