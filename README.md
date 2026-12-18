@@ -6,7 +6,8 @@
 > - **AES-GCM microphone transport (required)** — authenticated encryption with a 64-bit counter nonce and replay window, negotiated via encryption flag `0x10`; legacy plaintext/CBC mic packets are refused. Needs a matching client (links above).
 > - **Controllers** — the bundled ViGEmBus is installed silently and waited for (no extra window or reboot prompt).
 > - **AMD fix** — FFmpeg 8.0 build-deps; fixes the AMF encoder-probe hang on RDNA4 (ClassicOldSong/Apollo#1588).
-> - **Installer** — ships the missing `SudoVDA.dll`/`nefconc.exe` so the virtual display driver installs from a local build.
+> - **Capture fix (Windows)** — when desktop duplication reports access lost but the display is unchanged, only the duplication is re-created (not the whole capture device/encoder), and the first frame of a new duplication is used even if Windows reports no new present. Fixes 10–60 s of black screen (cursor only) at stream start, seen with the virtual display in a Hyper-V GPU-P VM after boot.
+> - **Installer** — ships the missing `SudoVDA.dll`/`nefconc.exe` so the virtual display driver installs from a local build; upgrades no longer lose `ApolloService` when the old service is still pending deletion.
 > - Version reports as `0.4.6.<commit>`; mic stream uses UDP port base+12 (48001 by default).
 >
 > Binaries: see [Releases](https://github.com/vefilippo/Apollo/releases).
