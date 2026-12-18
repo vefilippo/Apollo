@@ -39,3 +39,16 @@ sc delete sunshinesvc
 rem Stop and delete the new ApolloService service
 net stop ApolloService
 sc delete ApolloService
+
+rem sc delete only marks the service for deletion while it is still stopping or a handle to it
+rem is open. Wait (up to 30 seconds) until it is really gone, so that an install running right
+rem after this one (an upgrade) does not reconfigure a service that is about to disappear.
+set /a DELETE_WAIT=0
+:wait_for_delete
+sc query ApolloService > nul 2>&1
+if !ERRORLEVEL!==1060 goto deleted
+if !DELETE_WAIT! GEQ 30 goto deleted
+set /a DELETE_WAIT+=1
+ping -n 2 127.0.0.1 > nul
+goto wait_for_delete
+:deleted

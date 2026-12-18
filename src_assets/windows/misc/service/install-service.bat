@@ -16,6 +16,27 @@ rem Remove the legacy SunshineSvc service
 net stop sunshinesvc
 sc delete sunshinesvc
 
+rem An uninstall that ran just before (e.g. the previous version's, during an upgrade) may have
+rem only marked ApolloService for deletion, because it was still stopping or a handle to it was
+rem open. "sc config" then fails with 1072 and SCM deletes the service later, leaving none.
+rem Wait for such a pending deletion to finish so the service is created fresh below.
+rem (ping is used for the delay because "timeout" fails without an interactive console.)
+set /a DELETE_WAIT=0
+:wait_for_pending_delete
+sc qc %SERVICE_NAME% > nul 2>&1
+if not !ERRORLEVEL!==0 goto check_existing_service
+sc description %SERVICE_NAME% "Apollo is a self-hosted game stream host for Moonlight." > nul 2>&1
+if not !ERRORLEVEL!==1072 goto check_existing_service
+if !DELETE_WAIT! GEQ 30 (
+    echo %SERVICE_NAME% is still marked for deletion after 30 seconds
+    goto check_existing_service
+)
+if !DELETE_WAIT!==0 echo Waiting for the pending deletion of %SERVICE_NAME% to finish...
+set /a DELETE_WAIT+=1
+ping -n 2 127.0.0.1 > nul
+goto wait_for_pending_delete
+
+:check_existing_service
 rem Check if ApolloService already exists
 sc qc %SERVICE_NAME% > nul 2>&1
 if %ERRORLEVEL%==0 (
