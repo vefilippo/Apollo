@@ -1,230 +1,91 @@
-# Apollo
+# Apollo with mic passthrough
 
-> **About this fork** — personal build of [ClassicOldSong/Apollo](https://github.com/ClassicOldSong/Apollo) with microphone passthrough and Windows/AMD fixes. Pair it with [Artemis Android](https://github.com/vefilippo/moonlight-android) or [Artemis desktop](https://github.com/vefilippo/artemis) from the same account.
->
-> - **Microphone passthrough** — merges upstream PR #1428 (client mic → *Microphone (Steam Streaming Microphone)*), hardened: reconnect-safe playout, serialized device lifetime, automatic recovery after audio-device changes, rate-limited logging; enabled by default (`stream_mic`).
-> - **AES-GCM microphone transport (required)** — authenticated encryption with a 64-bit counter nonce and replay window, negotiated via encryption flag `0x10`; legacy plaintext/CBC mic packets are refused. Needs a matching client (links above).
-> - **Controllers** — the bundled ViGEmBus is installed silently and waited for (no extra window or reboot prompt).
-> - **AMD fix** — FFmpeg 8.0 build-deps; fixes the AMF encoder-probe hang on RDNA4 (ClassicOldSong/Apollo#1588).
-> - **Capture fix (Windows)** — when desktop duplication reports access lost but the display is unchanged, only the duplication is re-created (not the whole capture device/encoder), and the first frame of a new duplication is used even if Windows reports no new present. Fixes 10–60 s of black screen (cursor only) at stream start, seen with the virtual display in a Hyper-V GPU-P VM after boot.
-> - **Installer** — ships the missing `SudoVDA.dll`/`nefconc.exe` so the virtual display driver installs from a local build; upgrades no longer lose `ApolloService` when the old service is still pending deletion.
-> - Version reports as `0.4.6.<commit>`; mic stream uses UDP port base+12 (48001 by default).
->
-> Binaries: see [Releases](https://github.com/vefilippo/Apollo/releases).
+This is a Windows game-streaming host that **receives your microphone from the client**. You can play on the streaming PC from another room or another device, and use voice chat in games or talk on calls there. Your voice arrives on the host as a normal Windows microphone.
 
-Apollo is a self-hosted desktop stream host for [Artemis(Moonlight Noir)](https://github.com/ClassicOldSong/moonlight-android). Offering low latency, native client resolution, cloud gaming server capabilities with support for AMD, Intel, and Nvidia GPUs for hardware encoding. Software encoding is also available. A web UI is provided to allow configuration and client pairing from your favorite web browser. Pair from the local server or any mobile device.
+It is a fork of **[Apollo](https://github.com/ClassicOldSong/Apollo)** by ClassicOldSong, itself built on Sunshine. Everything Apollo does, this build does too. It adds microphone passthrough and fixes for Windows, AMD GPUs and the installer. See [Where this build comes from](#where-this-build-comes-from).
 
-Major features:
+## What this build adds
 
-- [x] Built-in Virtual Display with HDR support that matches the resolution/framerate config of your client automatically
-- [x] Permission management for clients
-- [x] Clipboard sync
-- [x] Windows remote microphone redirection through Steam Streaming Microphone with host-side debug visibility
-- [x] Commands for client connection/disconnection (checkout [Auto pause/resume games](https://github.com/ClassicOldSong/Apollo/wiki/Auto-pause-resume-games))
-- [x] Input only mode
+- **Microphone passthrough.** It accepts the client's Opus microphone stream, decodes it, and plays it into the Steam Streaming Microphone driver. Host apps then select *Microphone (Steam Streaming Microphone)*. The stream survives reconnects and audio-device changes, and is on by default (`stream_mic`). It also unmutes the Steam playback endpoint if Windows left it muted, and uses a 16-bit format.
+- **Encrypted microphone (AES-GCM).** Microphone packets must be authenticated and encrypted, with a counter nonce and a replay window. Plaintext and older CBC microphone packets are refused.
+- **Fast start on virtual displays.** If Windows desktop capture loses access while the display itself is unchanged, only the capture is re-created, not the whole capture and encoder pipeline. The first frame of a new capture is always used. This fixes 10–60 s of black screen (cursor only) at stream start, seen with the virtual display in a GPU-partitioned Hyper-V VM.
+- **AMD RDNA4 fix.** It is built against FFmpeg 8.0, which fixes the AMF encoder probe hang on RX 9000-series GPUs ([ClassicOldSong/Apollo#1588](https://github.com/ClassicOldSong/Apollo/issues/1588)).
+- **Installer fixes.**
+  - ViGEmBus (controllers) installs silently, with no extra window or reboot prompt.
+  - The SudoVDA virtual display driver installs from a local build.
+  - Upgrading no longer loses `ApolloService`.
 
-## Usage
+Pair it with a **Pheme** client to send your microphone:
 
-Refer to LizardByte's documentation hosted on [Read the Docs](https://docs.lizardbyte.dev/projects/sunshine) for now.
+- [Pheme](https://github.com/vefilippo/pheme) for Windows and macOS.
+- [Pheme for Android](https://github.com/vefilippo/pheme-android).
 
-Currently Virtual Display support is Windows only, Linux support is planned and will be implemented in the future.
+Upstream Artemis, Moonlight and other clients still work for video, audio and input. They just don't send a microphone.
 
-## About Permission System
+## Download
 
-Check out the [Wiki](https://github.com/ClassicOldSong/Apollo/wiki/Permission-System)
+| Platform | File | Notes |
+|---|---|---|
+| Windows 10/11 x64 | `Apollo-0.4.6-mic.N-setup.exe` from [Releases](https://github.com/vefilippo/Apollo/releases) | Needs Steam installed, which provides the Steam Streaming Microphone driver. |
 
-> [!NOTE]
-> The **FIRST** client paired with Apollo will be granted with FULL permissions, then other newly paired clients will only be granted with `View Streams` and `List Apps` permission. If you encounter `Permission Denied` error when trying to launch any app, go check the permission for that device and grant `Launch Apps` permission. The same applies to the situation when you find that you can't move mouse or type with keyboard on newly paired clients, grant the corresponding client `Mouse Input` and `Keyboard Input` permissions.
+**Coming from Apollo?** Install over it. Your configuration, apps and paired clients are kept. The version shows as `0.4.6.<commit>`.
 
-## About Virtual Display
+## Microphone setup
 
-> [!WARNING]
-> ***It is highly recommend to remove any other virtual display solutions from your system and Apollo/Sunshine config, to reduce confusions and compatibility issues.***
+1. Install Steam on the host, if it isn't there already.
+2. On the client, turn on microphone streaming. In Pheme, choose the input device under *Settings → Audio*.
+3. On the host, pick *Microphone (Steam Streaming Microphone)* as the microphone in your game or voice app.
 
-> [!NOTE]
-> **TL;DR** Just treat your Artemis/Moonlight client like a dedicated PnP monitor with Apollo.
+If the voice sounds loud and distorted, lower the level of *Microphone (Steam Streaming Microphone)* in Windows Sound settings: 100% on that slider is +30 dB of gain, and about 53% is 0 dB. For details and debugging, see [docs/remote_microphone.md](docs/remote_microphone.md).
 
-Apollo uses SudoVDA for virtual display. It features auto resolution and framerate matching for your Artemis/Moonlight clients. The virtual display is created upon the stream starts and removed once the app quits. **If you do not see a new virtual display added or removed when the stream starts or stops, there may be a driver misconfiguration, or another persistent virtual display might still be active.**
+## Network
 
-The virtual display works just like any physically attached monitors with SudoVDA, there's completely no need for a super complicated solution to "fix" resolution configurations for your devices. Unlike all other solutions that reuses one identity or generate a random one each time for any virtual display sessions, **Apollo assigns a fixed identity for each Artemis/Moonlight client, so your display configuration will be automatically remembered and managed by Windows natively.**
+With the default base port 47989:
 
-## About Remote Microphone Redirection
+- TCP 47984, 47989, 48010
+- UDP 47998–48001 (48001 is the microphone)
 
-This fork adds a working Windows remote microphone path for compatible Moonlight/Artemis clients.
+Never expose 47990 (the web UI) to the internet.
 
-Apollo accepts the client's Opus microphone packets, decodes them on the host, and renders the audio into the Steam playback endpoint `Speakers (Steam Streaming Microphone)`. Host applications should then select `Microphone (Steam Streaming Microphone)` as their microphone source.
+## Using Apollo
 
-Setup and implementation notes are documented in [docs/remote_microphone.md](docs/remote_microphone.md).
+The rest works as in upstream Apollo:
 
-## Configuration for dual GPU laptops
+- **Virtual display.** Each client gets its own SudoVDA virtual display, matched to its resolution and frame rate, with a fixed identity so Windows remembers its settings. Remove other virtual display tools to avoid conflicts.
+- **Permissions.** The first client you pair gets full permissions. Later clients can only view streams and list apps until you grant them more, for example *Launch Apps*, *Mouse Input* or *Keyboard Input*. See the [permission system wiki page](https://github.com/ClassicOldSong/Apollo/wiki/Permission-System).
+- **Dual GPU laptops.** Set *Adapter Name* to the dGPU and enable *Headless mode* in the *Audio/Video* tab, then restart.
+- **HDR.** Needs Windows 11 23H2 or later (24H2 recommended). How good it looks depends mostly on the client. See the [notes on HDR](https://github.com/ClassicOldSong/Apollo/issues/164).
+- **More help.** The upstream wiki covers [multiple instances](https://github.com/ClassicOldSong/Apollo/wiki/How-to-start-multiple-instances-of-Apollo), the [FAQ](https://github.com/ClassicOldSong/Apollo/wiki/FAQ) and the [Stuttering Clinic](https://github.com/ClassicOldSong/Apollo/wiki/Stuttering-Clinic). General configuration follows [Sunshine's documentation](https://docs.lizardbyte.dev/projects/sunshine).
 
-Apollo supports dual GPUs seamlessly.
+## Building
 
-If you want to use your dGPU, just set the `Adapter Name` to your dGPU and enable `Headless mode` in `Audio/Video` tab, save and restart your computer. No dummy plug is needed any more, the image will be rendered and encoded directly from your dGPU.
+This build is made on Windows with MSYS2 (UCRT64). See [docs/building.md](docs/building.md) for the packages to install. Then:
 
-## About HDR
-
-HDR starts supporting from Windows 11 23H2 and generally supported on 24H2. Some systems might not have HDR toggle on 23H2 and you just need to upgrade to 24H2. Any system lower than 23H2/Windows 10 will not have HDR option available.
-
-> [!NOTE]
-> The below section is written for professional media workers. It doesn't stop you from enabling HDR if you know what you're doing and have deep understanding about how HDR works.
->
-> Apollo and SudoVDA can handle HDR just fine like any other streaming solutions.
->
-> If you have had good experience with HDR previously, you can safely ignore this section.
->
-> If you're curious, read on, but don't blame Apollo for poor HDR support.
-
-Whether HDR streaming looks good, it depends completely on your client.
-
-In short, ICC color correction should be totally useless while streaming HDR. It's your client's job to get HDR content displayed right, not the host. But in fact, it does affect the captured video stream and reflect changes on devices that can handle HDR correctly. On other devices that can't, the info is not respected at all.
-
-It's very complicated to explain why HDR is a total mess, and why enabling HDR makes the image appear dark/yellow. If it's your first time got HDR streaming working, and thinks HDR looks awful, you're right, but that's not Apollo's fault, it's your device that tone mapped SDR content to the maximum of the capability of its screen, there's no headroom for anything beyond that actual peak brightness for HDR. For details, please take a look [here](https://github.com/ClassicOldSong/Apollo/issues/164).
-
-For client devices, usually Apple products that have HDR capability can be trusted to have good results, other than that, your luck depends.
-
-<details>
-<summary>DEPRECATION ALERT</summary>
-
-Enabling HDR is **generally not recommended** with **ANY streaming solutions** at this moment, probably in the long term. The issue with **HDR itself** is huge, with loads of semi-incompatible standards, and massive variance between device configurations and capabilities. Game support for HDR is still choppy.
-
-SDR actually provides much more stable color accuracy, and are widely supported throughout most devices you can imagine. For games, art style can easily overcome the shortcoming with no HDR, and SDR has pretty standard workflows to ensure their visual performance. So HDR isn't *that* important in most of the cases.
-
-</details>
-
-## How to run multiple instances of Apollo for multiple virtual displays
-
-Follow the instructions in the [Wiki](https://github.com/ClassicOldSong/Apollo/wiki/How-to-start-multiple-instances-of-Apollo).
-
-## FAQ
-Moved to [WiKi](https://github.com/ClassicOldSong/Apollo/wiki/FAQ)
-
-## Stuttering Clinic
-Here're some common causes and solutions for stutters: [WiKi](https://github.com/ClassicOldSong/Apollo/wiki/Stuttering-Clinic).
-
-## Device specific setups
-- Pixel devices might not be able to use native resolution:
-  - Change the device resolution to Max: https://github.com/ClassicOldSong/Apollo/issues/700
-
-## System Requirements
-
-> **Warning**: This table is a work in progress. Do not purchase hardware based on this.
-
-**Minimum Requirements**
-
-| **Component** | **Description** |
-|---------------|-----------------|
-| GPU           | AMD: VCE 1.0 or higher, see: [obs-amd hardware support](https://github.com/obsproject/obs-amd-encoder/wiki/Hardware-Support) |
-|               | Intel: VAAPI-compatible, see: [VAAPI hardware support](https://www.intel.com/content/www/us/en/developer/articles/technical/linuxmedia-vaapi.html) |
-|               | Nvidia: NVENC enabled cards, see: [nvenc support matrix](https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new) |
-| CPU           | AMD: Ryzen 3 or higher |
-|               | Intel: Core i3 or higher |
-| RAM           | 4GB or more |
-| OS            | Windows: 10+ (Windows Server requires [manual installation](https://github.com/nefarius/ViGEmBus/issues/153) for gamepad support) |
-|               | macOS: 12+ |
-|               | Linux/Debian: 11 (bullseye) |
-|               | Linux/Fedora: 39+ |
-|               | Linux/Ubuntu: 22.04+ (jammy) |
-| Network       | Host: 5GHz, 802.11ac |
-|               | Client: 5GHz, 802.11ac |
-
-**4k Suggestions**
-
-| **Component** | **Description** |
-|---------------|-----------------|
-| GPU           | AMD: Video Coding Engine 3.1 or higher |
-|               | Intel: HD Graphics 510 or higher |
-|               | Nvidia: GeForce GTX 1080 or higher |
-| CPU           | AMD: Ryzen 5 or higher |
-|               | Intel: Core i5 or higher |
-| Network       | Host: CAT5e ethernet or better |
-|               | Client: CAT5e ethernet or better |
-
-**HDR Suggestions**
-
-| **Component** | **Description** |
-|---------------|-----------------|
-| GPU           | AMD: Video Coding Engine 3.4 or higher |
-|               | Intel: UHD Graphics 730 or higher |
-|               | Nvidia: Pascal-based GPU (GTX 10-series) or higher |
-| CPU           | AMD: todo |
-|               | Intel: todo |
-| Network       | Host: CAT5e ethernet or better |
-|               | Client: CAT5e ethernet or better |
-
-## Integrations
-
-SudoVDA: Virtual Display Adapter Driver used in Apollo
-
-[Artemis](https://github.com/ClassicOldSong/moonlight-android): Integrated Virtual Display options control from client side
-
-**NOTE**: Artemis currently supports Android only. Other platforms will come later.
-
-## Support
-
-Currently support is only provided via GitHub Issues/Discussions.
-
-No real time chat support will ever be provided for Apollo and Artemis. Including but not limited to:
-
-- Discord
-- Telegram
-- Whatsapp
-- QQ
-- WeChat 
-
-> When there's a chat, there're dramas. -- Confucius
-
-## Downloads
-
-### Direct Download
-
-**Recommended**
-
-[Releases](https://github.com/ClassicOldSong/Apollo/releases)
-
-### WinGet
-
-**Note:** Community maintained
-
-In an elevated PowerShell window, run
-
-```pwsh
-winget install ClassicOldSong.Apollo
-
+```sh
+git submodule update --init --recursive
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C build
+cd build && cpack -G NSIS   # installer in build/cpack_artifacts
 ```
 
-You'll need WinGet installed first.
+Two setup details:
 
-### Chocolatey
+- Run the build with `MSYS2_PATH_TYPE=inherit`, so the web UI build can find Node.js.
+- Use Git for Windows as `GIT_EXECUTABLE`.
 
-**Note:** Community maintained
+## Where this build comes from
 
-You can also install the apollo streaming server with chocolatey.
+This build is the latest step in a chain of open-source projects:
 
-Install Chocolatey if you don't have it, then run the following command in an elevated PowerShell/CMD window:
+1. **[Sunshine](https://github.com/LizardByte/Sunshine)** by [LizardByte](https://github.com/LizardByte) is the base: capture, encoding, the GameStream-compatible protocol, input and the web UI.
+2. **[Apollo](https://github.com/ClassicOldSong/Apollo)** by [ClassicOldSong](https://github.com/ClassicOldSong) added the SudoVDA virtual display, per-client permissions, clipboard sync, server commands and more. **This build was forked from Apollo's `master` branch at commit `adc5c5a0` (21 May 2026).** That is after tag v0.4.8, but the project version there is still 0.4.6, which is why this build reports 0.4.6.
+3. **Microphone passthrough** comes from [logabell](https://github.com/logabell)'s Apollo pull request [#1428](https://github.com/ClassicOldSong/Apollo/pull/1428). That pull request was merged here and then hardened. logabell also wrote [moonlight-qt-mic](https://github.com/logabell/moonlight-qt-mic), the client side that Pheme's microphone capture started from.
+4. **This build** adds AES-GCM microphone encryption, the reconnect and device-recovery work, the capture fix for virtual displays, the AMD RDNA4 fix and the installer fixes.
 
-```pwsh
-choco upgrade apollo -y 
-```
+Thanks also to the [Moonlight Team](https://github.com/moonlight-stream) for the streaming protocol and clients, and to [Nefarius](https://github.com/nefarius) for ViGEmBus.
 
-Same command can be used to upgrade, add to a scheduled task to automate updates.
-
-See more details on the chocolatey package [here](https://community.chocolatey.org/packages/apollo)
-
-## Disclaimer
-
-I got kicked from Moonlight and Sunshine's Discord server and banned from Sunshine's GitHub repo literally for helping people out.
-
-This is what I got for finding a bug, opened an issue, getting no response, troubleshoot myself, fixed the issue myself, shared it by PR to the main repo hoping my efforts can help someone else during the maintenance gap.
-
-Yes, I'm going away. [Apollo](https://github.com/ClassicOldSong/Apollo) and [Artemis(Moonlight Noir)](https://github.com/ClassicOldSong/moonlight-android) will no longer be compatible with OG Sunshine and OG Moonlight eventually, but they'll work even better with much more carefully designed features.
-
-The Moonlight repo had stayed silent for 5 months, with nobody actually responding to issues, and people are getting totally no help besides the limited FAQ in their Discord server. I tried to answer issues and questions, solve problems within my ability but I got kicked out just for helping others.
-
-**PRs for feature improvements are welcomed here unlike the main repo, your ideas are more likely to be appreciated and your efforts are actually being respected. We welcome people who can and willing to share their efforts, helping yourselves and other people in need.**
-
-**Update**: They have contacted me and apologized for this incident, but the fact it **happened** still motivated me to start my own fork.
+This is an independent fork. It isn't affiliated with or supported by the projects above. Please report problems with this build [here](https://github.com/vefilippo/Apollo/issues), not to them.
 
 ## License
 
-GPLv3
+GPL v3. See [LICENSE](LICENSE).
