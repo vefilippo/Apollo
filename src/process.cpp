@@ -932,6 +932,21 @@ namespace proc {
     return ss.str();
   }
 
+  /**
+   * @brief Expand a list of global prep/state commands (from sunshine.conf) for one app.
+   * @param env Environment used to expand variables in the commands.
+   * @param global_cmds config::sunshine.prep_cmds or config::sunshine.state_cmds.
+   * @return The commands with their do/undo strings expanded.
+   */
+  std::vector<proc::cmd_t> expand_global_cmds(boost::process::v1::native_environment &env, const std::vector<proc::cmd_t> &global_cmds) {
+    std::vector<proc::cmd_t> cmds;
+    cmds.reserve(global_cmds.size());
+    for (const auto &cmd : global_cmds) {
+      cmds.emplace_back(parse_env_val(env, cmd.do_cmd), parse_env_val(env, cmd.undo_cmd), bool {cmd.elevated});
+    }
+    return cmds;
+  }
+
   std::string validate_app_image_path(std::string app_image_path) {
     if (app_image_path.empty()) {
       return DEFAULT_APP_IMAGE_PATH;
@@ -1273,16 +1288,7 @@ namespace proc {
           std::vector<proc::cmd_t> prep_cmds;
           bool exclude_global_prep = app_node.value("exclude-global-prep-cmd", false);
           if (!exclude_global_prep) {
-            prep_cmds.reserve(config::sunshine.prep_cmds.size());
-            for (auto &prep_cmd : config::sunshine.prep_cmds) {
-              auto do_cmd = parse_env_val(this_env, prep_cmd.do_cmd);
-              auto undo_cmd = parse_env_val(this_env, prep_cmd.undo_cmd);
-              prep_cmds.emplace_back(
-                std::move(do_cmd),
-                std::move(undo_cmd),
-                std::move(prep_cmd.elevated)
-              );
-            }
+            prep_cmds = expand_global_cmds(this_env, config::sunshine.prep_cmds);
           }
           if (app_node.contains("prep-cmd") && app_node["prep-cmd"].is_array()) {
             for (auto &prep_node : app_node["prep-cmd"]) {
@@ -1301,16 +1307,7 @@ namespace proc {
           std::vector<proc::cmd_t> state_cmds;
           bool exclude_global_state_cmds = app_node.value("exclude-global-state-cmd", false);
           if (!exclude_global_state_cmds) {
-            state_cmds.reserve(config::sunshine.state_cmds.size());
-            for (auto &state_cmd : config::sunshine.state_cmds) {
-              auto do_cmd = parse_env_val(this_env, state_cmd.do_cmd);
-              auto undo_cmd = parse_env_val(this_env, state_cmd.undo_cmd);
-              state_cmds.emplace_back(
-                std::move(do_cmd),
-                std::move(undo_cmd),
-                std::move(state_cmd.elevated)
-              );
-            }
+            state_cmds = expand_global_cmds(this_env, config::sunshine.state_cmds);
           }
           if (app_node.contains("state-cmd") && app_node["state-cmd"].is_array()) {
             for (auto &prep_node : app_node["state-cmd"]) {
@@ -1433,6 +1430,10 @@ namespace proc {
       ctx.wait_all = false; // Desktop doesn't have a specific command to wait for
       ctx.exit_timeout = 5s;
 
+      // Built-in entry with no apps.json node: always gets the global commands
+      ctx.prep_cmds = expand_global_cmds(this_env, config::sunshine.prep_cmds);
+      ctx.state_cmds = expand_global_cmds(this_env, config::sunshine.state_cmds);
+
       // Calculate unique ID
       auto possible_ids = calculate_app_id(ctx.name, ctx.image_path, i++);
       if (ids.count(std::get<0>(possible_ids)) == 0) {
@@ -1466,6 +1467,11 @@ namespace proc {
       ctx.auto_detach = true;
       ctx.wait_all = false;
       ctx.exit_timeout = 5s;
+
+      // Built-in entry with no apps.json node: always gets the global commands,
+      // like an apps.json app without exclude-global-prep-cmd/-state-cmd
+      ctx.prep_cmds = expand_global_cmds(this_env, config::sunshine.prep_cmds);
+      ctx.state_cmds = expand_global_cmds(this_env, config::sunshine.state_cmds);
 
       auto possible_ids = calculate_app_id(ctx.name, ctx.image_path, i++);
       if (ids.count(std::get<0>(possible_ids)) == 0) {
