@@ -33,6 +33,7 @@
 #include "process.h"
 #include "rtsp.h"
 #include "stream.h"
+#include "speedtest.h"
 #include "system_tray.h"
 #include "utility.h"
 #include "uuid.h"
@@ -1570,6 +1571,44 @@ namespace nvhttp {
     return;
   }
 
+  /**
+   * @brief Issue a one-time speed test ticket to a paired client with view permission.
+   */
+  void speedtestTicket(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+
+    auto named_cert_p = get_verified_cert(request);
+    if (!config::sunshine.speed_test) {
+      response->write(SimpleWeb::StatusCode::client_error_not_found);
+      response->close_connection_after_response = true;
+      return;
+    }
+    if (!speedtest::ticket_allowed(named_cert_p->perm)) {
+      BOOST_LOG(debug) << "Permission speed test denied for [" << named_cert_p->name << "] (" << (uint32_t) named_cert_p->perm << ")";
+      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+      response->close_connection_after_response = true;
+      return;
+    }
+
+    auto ticket = speedtest::issue_ticket(named_cert_p->uuid, request->remote_endpoint().address());
+    if (!ticket) {
+      response->write(SimpleWeb::StatusCode::client_error_too_many_requests);
+      response->close_connection_after_response = true;
+      return;
+    }
+
+    pt::ptree tree;
+    tree.put("root.<xmlattr>.status_code", 200);
+    tree.put("root.ticket", ticket->ticket);
+    tree.put("root.port", ticket->port);
+    tree.put("root.lifetime", std::chrono::duration_cast<std::chrono::seconds>(speedtest::TICKET_LIFETIME).count());
+
+    std::ostringstream data;
+    pt::write_xml(data, tree);
+    response->write(data.str());
+    response->close_connection_after_response = true;
+  }
+
   void
   setClipboard(resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
@@ -1728,6 +1767,7 @@ namespace nvhttp {
     https_server.resource["^/cancel$"]["GET"] = cancel;
     https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
     https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
+    https_server.resource["^/speedtest$"]["GET"] = speedtestTicket;
 
     https_server.config.reuse_address = true;
     https_server.config.address = net::af_to_any_address_string(address_family);

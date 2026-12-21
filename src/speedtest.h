@@ -18,6 +18,7 @@
 
 // local includes
 #include "crypto.h"
+#include "network.h"
 #include "platform/common.h"
 
 namespace speedtest {
@@ -73,4 +74,20 @@ namespace speedtest {
 
   /// Forget all tickets and rate-limit history.
   void reset_for_tests();
+
+  /**
+   * @brief Accept any cookie instead of requiring a ticket. Tests only: lets the
+   *        stock iperf3 client, which sends a random cookie, exercise the server.
+   */
+  void accept_any_cookie_for_tests(bool accept);
+
+  /**
+   * @brief Start the speed test server on the configured port (base port + PORT).
+   * @return Handle that stops the server when destroyed, or nullptr when disabled
+   *         in the config or the port can't be bound.
+   */
+  std::unique_ptr<platf::deinit_t> start();
+
+  /// Start the speed test server on an explicit port and address family.
+  std::unique_ptr<platf::deinit_t> start_on(std::uint16_t port, net::af_e af);
 }  // namespace speedtest

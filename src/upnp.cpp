@@ -17,6 +17,7 @@
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "speedtest.h"
 #include "rtsp.h"
 #include "stream.h"
 #include "upnp.h"
@@ -82,6 +83,12 @@ namespace upnp {
         {{gs_http, gs_http, "TCP"s}, "Sunshine - Client HTTP"s},
         {{gs_https, gs_https, "TCP"s}, "Sunshine - Client HTTPS"s},
       });
+
+      if (config::sunshine.speed_test) {
+        auto speed_test = std::to_string(net::map_port(speedtest::PORT));
+        mappings.emplace_back(mapping_t {{speed_test, speed_test, "TCP"s}, "Apollo - Speed test"s});
+        mappings.emplace_back(mapping_t {{speed_test, speed_test, "UDP"s}, "Apollo - Speed test"s});
+      }
 
       // Only map port for the Web Manager if it is configured to accept connection from WAN
       if (net::from_enum_string(config::nvhttp.origin_web_ui_allowed) > net::LAN) {

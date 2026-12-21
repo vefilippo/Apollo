@@ -291,6 +291,7 @@ namespace config {
     std::vector<prep_cmd_t> prep_cmds;
     std::vector<prep_cmd_t> state_cmds;
     std::vector<server_cmd_t> server_cmds;
+    bool speed_test;  ///< Answer speed tests from allowed paired clients (base port + 22)
   };
 
   extern video_t video;

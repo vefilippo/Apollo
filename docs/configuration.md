@@ -1563,6 +1563,32 @@ editing the `conf` file in a text editor. Use the examples as reference.
     </tr>
 </table>
 
+### speed_test
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Answer speed tests from paired clients that have the View permission (Pheme's *Speed Test*).
+            The client gets a one-time ticket over the HTTPS port, then measures UDP loss, jitter and
+            throughput from the host on port base + 22 (TCP and UDP). Tests are capped at 100 Mbit/s and
+            10 seconds, one at a time. With UPnP on, the port is opened on the router too.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            speed_test = disabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### address_family
 
 <table>

@@ -26,6 +26,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "rtsp.h"
+#include "speedtest.h"
 #include "video.h"
 #include "utility.h"
 
@@ -604,6 +605,7 @@ namespace config {
     {},  // prep commands
     {},  // state commands
     {},  // server commands
+    true,  // speed_test
   };
 
   bool endline(char ch) {
@@ -1307,9 +1309,10 @@ namespace config {
     bool_f(vars, "notify_pre_releases", sunshine.notify_pre_releases);
     bool_f(vars, "legacy_ordering", sunshine.legacy_ordering);
     bool_f(vars, "forward_rumble", input.forward_rumble);
+    bool_f(vars, "speed_test", sunshine.speed_test);
 
     int port = sunshine.port;
-    int_between_f(vars, "port"s, port, {1024 + nvhttp::PORT_HTTPS, 65535 - rtsp_stream::RTSP_SETUP_PORT});
+    int_between_f(vars, "port"s, port, {1024 + nvhttp::PORT_HTTPS, 65535 - speedtest::PORT});
     sunshine.port = (std::uint16_t) port;
 
     string_restricted_f(vars, "address_family", sunshine.address_family, {"ipv4"sv, "both"sv});

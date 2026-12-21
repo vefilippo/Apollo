@@ -23,6 +23,14 @@ const effectivePort = computed(() => +config.value?.port ?? defaultMoonlightPort
               default="false"
     ></Checkbox>
 
+    <!-- Speed test -->
+    <Checkbox class="mb-3"
+              id="speed_test"
+              locale-prefix="config"
+              v-model="config.speed_test"
+              default="true"
+    ></Checkbox>
+
     <!-- Address family -->
     <div class="mb-3">
       <label for="address_family" class="form-label">{{ $t('config.address_family') }}</label>
@@ -44,7 +52,7 @@ const effectivePort = computed(() => +config.value?.port ?? defaultMoonlightPort
         <i class="fa-solid fa-xl fa-triangle-exclamation"></i> {{ $t('config.port_alert_1') }}
       </div>
       <!-- Add warning if any port is above 65535 -->
-      <div class="alert alert-danger" v-if="(+effectivePort + 21) > 65535">
+      <div class="alert alert-danger" v-if="(+effectivePort + 22) > 65535">
         <i class="fa-solid fa-xl fa-triangle-exclamation"></i> {{ $t('config.port_alert_2') }}
       </div>
       <!-- Create a port table for the various ports needed by Apollo -->
@@ -90,6 +98,12 @@ const effectivePort = computed(() => +config.value?.port ?? defaultMoonlightPort
           <td>{{ $t('config.port_udp') }}</td>
           <td>{{+effectivePort + 9}} - {{+effectivePort + 11}}</td>
           <td></td>
+        </tr>
+        <tr>
+          <!-- Speed test (TCP and UDP) -->
+          <td>{{ $t('config.port_tcp') }} / {{ $t('config.port_udp') }}</td>
+          <td>{{+effectivePort + 22}}</td>
+          <td>{{ $t('config.speed_test') }}</td>
         </tr>
         <!--            <tr>-->
         <!--              &lt;!&ndash; Mic &ndash;&gt;-->

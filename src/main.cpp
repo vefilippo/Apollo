@@ -19,6 +19,7 @@
 #include "nvhttp.h"
 #include "process.h"
 #include "system_tray.h"
+#include "speedtest.h"
 #include "upnp.h"
 #include "uuid.h"
 #include "video.h"
@@ -421,6 +422,8 @@ int main(int argc, char *argv[]) {
   auto sync_upnp = std::async(std::launch::async, [&upnp_unmap]() {
     upnp_unmap = upnp::start();
   });
+
+  auto speedtest_server = speedtest::start();
 
   // FIXME: Temporary workaround: Simple-Web_server needs to be updated or replaced
   if (shutdown_event->peek()) {

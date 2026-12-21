@@ -146,3 +146,123 @@ TEST(SpeedTestAccess, RequiresViewPermission) {
   EXPECT_FALSE(speedtest::ticket_allowed(PERM::list));
   EXPECT_FALSE(speedtest::ticket_allowed(PERM::_no));
 }
+
+// Server integration tests: the real iperf3 client against the built-in server.
+// They need C:\Tools\iperf3\iperf3.exe (or IPERF3 in the environment) and are skipped without it.
+
+#include <boost/property_tree/json_parser.hpp>
+#include <cstdio>
+#include <filesystem>
+#include <future>
+#include <sstream>
+#include <thread>
+
+namespace {
+  std::string iperf3_path() {
+    if (auto env = std::getenv("IPERF3")) {
+      return env;
+    }
+    return "C:/Tools/iperf3/iperf3.exe";
+  }
+
+  struct iperf_result_t {
+    int exit_code;
+    std::string output;
+  };
+
+  iperf_result_t run_iperf3(const std::string &args) {
+    auto cmd = "\"" + iperf3_path() + "\" " + args + " 2>&1";
+    iperf_result_t r {-1, {}};
+    FILE *pipe = popen(cmd.c_str(), "r");
+    if (!pipe) {
+      return r;
+    }
+    char buf[4096];
+    while (auto n = std::fread(buf, 1, sizeof(buf), pipe)) {
+      r.output.append(buf, n);
+    }
+    r.exit_code = pclose(pipe);
+    return r;
+  }
+
+  boost::property_tree::ptree parse_json(const std::string &s) {
+    boost::property_tree::ptree tree;
+    std::istringstream in {s.substr(s.find('{'))};
+    boost::property_tree::read_json(in, tree);
+    return tree;
+  }
+
+  constexpr std::uint16_t TEST_PORT = 49022;
+
+  class SpeedTestServer: public ::testing::Test {
+  protected:
+    void SetUp() override {
+      if (!std::filesystem::exists(iperf3_path())) {
+        GTEST_SKIP() << "iperf3 not found at " << iperf3_path();
+      }
+      speedtest::reset_for_tests();
+      speedtest::accept_any_cookie_for_tests(false);
+      server = speedtest::start_on(TEST_PORT, net::IPV4);
+      ASSERT_TRUE(server);
+    }
+
+    void TearDown() override {
+      server.reset();
+      speedtest::accept_any_cookie_for_tests(false);
+    }
+
+    std::unique_ptr<platf::deinit_t> server;
+  };
+}  // namespace
+
+TEST_F(SpeedTestServer, RealIperfClientGetsRequestedRate) {
+  speedtest::accept_any_cookie_for_tests(true);
+  auto r = run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 10M -t 2 -l 1200 -J");
+  ASSERT_EQ(r.exit_code, 0) << r.output;
+  auto json = parse_json(r.output);
+  auto bps = json.get<double>("end.sum.bits_per_second");
+  auto lost = json.get<double>("end.sum.lost_percent");
+  EXPECT_NEAR(bps, 10'000'000, 2'000'000) << r.output;
+  EXPECT_LT(lost, 1.0) << r.output;
+}
+
+TEST_F(SpeedTestServer, RefusesClientWithoutTicket) {
+  auto r = run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 1M -t 1 -l 1200");
+  EXPECT_NE(r.exit_code, 0) << r.output;
+  EXPECT_NE(r.output.find("busy"), std::string::npos) << r.output;  // iperf3's text for ACCESS_DENIED
+}
+
+TEST_F(SpeedTestServer, RefusesTcpMode) {
+  speedtest::accept_any_cookie_for_tests(true);
+  auto r = run_iperf3("-c 127.0.0.1 -p 49022 -R -t 1");
+  EXPECT_NE(r.exit_code, 0) << r.output;
+}
+
+TEST_F(SpeedTestServer, RefusesSecondClientWhileBusy) {
+  speedtest::accept_any_cookie_for_tests(true);
+  auto first = std::async(std::launch::async, [] {
+    return run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 1M -t 3 -l 1200");
+  });
+  std::this_thread::sleep_for(1s);
+  auto second = run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 1M -t 1 -l 1200");
+  EXPECT_NE(second.exit_code, 0) << second.output;
+  EXPECT_NE(second.output.find("busy"), std::string::npos) << second.output;
+  EXPECT_EQ(first.get().exit_code, 0);
+}
+
+TEST_F(SpeedTestServer, FreeAgainAfterClientVanishes) {
+  speedtest::accept_any_cookie_for_tests(true);
+  {
+    // Open the control connection, send a valid cookie and vanish.
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::socket s(io);
+    s.connect({boost::asio::ip::make_address("127.0.0.1"), TEST_PORT});
+    std::string cookie(37, 'a');
+    cookie.back() = '\0';
+    boost::asio::write(s, boost::asio::buffer(cookie));
+    std::this_thread::sleep_for(200ms);
+  }
+  std::this_thread::sleep_for(500ms);
+  auto r = run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 1M -t 1 -l 1200");
+  EXPECT_EQ(r.exit_code, 0) << r.output;
+}
