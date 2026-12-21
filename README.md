@@ -10,6 +10,7 @@ It is a fork of **[Apollo](https://github.com/ClassicOldSong/Apollo)** by Classi
 - **Encrypted microphone (AES-GCM).** Microphone packets must be authenticated and encrypted, with a counter nonce and a replay window. Plaintext and older CBC microphone packets are refused.
 - **Fast start on virtual displays.** If Windows desktop capture loses access while the display itself is unchanged, only the capture is re-created, not the whole capture and encoder pipeline. The first frame of a new capture is always used. This fixes 10–60 s of black screen (cursor only) at stream start, seen with the virtual display in a GPU-partitioned Hyper-V VM.
 - **AMD RDNA4 fix.** It is built against FFmpeg 8.0, which fixes the AMF encoder probe hang on RX 9000-series GPUs ([ClassicOldSong/Apollo#1588](https://github.com/ClassicOldSong/Apollo/issues/1588)).
+- **Speed test for Pheme.** Paired clients with the *View* permission can measure the connection from the host: Pheme's *Speed Test* gets a one-time ticket over the HTTPS port, then Apollo sends UDP test traffic (iperf3 protocol, at most 100 Mbit/s for 10 s, one test at a time) on base port + 22 and Pheme reports loss, jitter, round trip and a recommended bitrate. On by default (`speed_test`); with UPnP on, the port is opened on the router too.
 - **Global commands for built-in apps.** The global prep and pause/resume commands (`global_prep_cmd`, `global_state_cmd`) also run for the built-in *Virtual Display* app, as they do for apps in `apps.json`.
 - **Installer fixes.**
   - ViGEmBus (controllers) installs silently, with no extra window or reboot prompt.
@@ -43,8 +44,9 @@ If the voice sounds loud and distorted, lower the level of *Microphone (Steam St
 
 With the default base port 47989:
 
-- TCP 47984, 47989, 48010
-- UDP 47998–48001 (48001 is the microphone)
+- TCP 47984, 47989, 48010, 48011
+- UDP 47998–48001 (48001 is the microphone), 48011
+- 48011 (TCP and UDP) is the speed test; turn it off with `speed_test = disabled`.
 
 Never expose 47990 (the web UI) to the internet.
 
