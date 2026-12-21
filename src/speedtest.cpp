@@ -26,6 +26,7 @@
 #include "logging.h"
 #include "network.h"
 #include "speedtest.h"
+#include "utility.h"
 
 namespace pt = boost::property_tree;
 namespace asio = boost::asio;
@@ -170,15 +171,21 @@ namespace speedtest {
     constexpr std::uint32_t UDP_CONNECT_REPLY = 0x39383736;
     constexpr std::size_t COOKIE_SIZE = TICKET_LENGTH + 1;
     constexpr std::uint32_t MAX_JSON = 64 * 1024;
-    constexpr auto SESSION_TIMEOUT = 10s;
+    constexpr auto COOKIE_TIMEOUT = std::chrono::milliseconds {3000};
+    constexpr int MAX_UNAUTHENTICATED = 8;
+    std::atomic<std::int64_t> session_timeout_ms {SESSION_TIMEOUT.count()};
 
     struct session_error: std::runtime_error {
       using std::runtime_error::runtime_error;
     };
 
     /// Completion token: fail with operation_aborted after SESSION_TIMEOUT.
+    std::chrono::milliseconds session_timeout() {
+      return std::chrono::milliseconds {session_timeout_ms.load()};
+    }
+
     auto deadline() {
-      return asio::cancel_after(SESSION_TIMEOUT, asio::use_awaitable);
+      return asio::cancel_after(session_timeout(), asio::use_awaitable);
     }
 
     class server_t: public platf::deinit_t {
@@ -208,17 +215,14 @@ namespace speedtest {
             }
             continue;
           }
-          if (busy) {
-            // One test at a time: iperf3 shows "the server is busy running a test".
+          if (unauthenticated >= MAX_UNAUTHENTICATED) {
+            // Too many connections that haven't shown a ticket yet: don't let them pile up.
             signed char state = ACCESS_DENIED;
             boost::system::error_code ignored;
             asio::write(sock, asio::buffer(&state, 1), ignored);
             continue;
           }
-          busy = true;
-          asio::co_spawn(acceptor.get_executor(), session(std::move(sock)), [this](std::exception_ptr) {
-            busy = false;
-          });
+          asio::co_spawn(acceptor.get_executor(), session(std::move(sock)), asio::detached);
         }
       }
 
@@ -264,14 +268,34 @@ namespace speedtest {
           co_return;
         }
 
+        // The ticket is checked before the one-test slot is taken, so a connection
+        // without one (a port scan, an idle socket) never blocks a real test.
+        bool holds_slot = false;
+        auto release = util::fail_guard([&]() {
+          if (holds_slot) {
+            busy = false;
+          }
+        });
+
         try {
           std::array<char, COOKIE_SIZE> cookie;
-          co_await asio::async_read(sock, asio::buffer(cookie), deadline());
+          ++unauthenticated;
+          auto [read_ec, n] = co_await asio::async_read(sock, asio::buffer(cookie), asio::cancel_after(std::min(COOKIE_TIMEOUT, session_timeout()), asio::as_tuple(asio::use_awaitable)));
+          --unauthenticated;
+          if (read_ec) {
+            co_return;
+          }
           if (!any_cookie && !redeem_ticket(std::string_view {cookie.data(), TICKET_LENGTH}, peer)) {
             BOOST_LOG(info) << "Speed test: refused "sv << peer.to_string() << " (no valid ticket)"sv;
             co_await send_state(sock, ACCESS_DENIED);
             co_return;
           }
+          if (busy.exchange(true)) {
+            // One test at a time: iperf3 shows "the server is busy running a test".
+            co_await send_state(sock, ACCESS_DENIED);
+            co_return;
+          }
+          holds_slot = true;
 
           co_await send_state(sock, PARAM_EXCHANGE);
           auto params = parse_params(co_await read_json(sock));
@@ -285,8 +309,18 @@ namespace speedtest {
             co_return;
           }
 
+          drain_udp();  // connect datagrams left over from an earlier test
           co_await send_state(sock, CREATE_STREAMS);
-          auto client = co_await wait_udp_connect(peer);
+          // Also watch the control connection, so a client that gives up is noticed at once.
+          auto connected = co_await (wait_udp_connect(peer) || read_state_nothrow(sock));
+          if (connected.index() == 1) {
+            co_return;  // the client ended the test or went away
+          }
+          auto maybe_client = std::get<0>(connected);
+          if (!maybe_client) {
+            throw session_error("no UDP connect datagram (is the UDP port blocked?)");
+          }
+          auto client = *maybe_client;
 
           BOOST_LOG(info) << "Speed test: sending "sv << params->bandwidth / 1000 << " kbit/s for "sv << params->time << " s to "sv << client.address().to_string();
           co_await send_state(sock, TEST_START);
@@ -316,7 +350,7 @@ namespace speedtest {
           co_await read_json(sock);  // the client's results: not needed
           co_await write_json(sock, results_json(stats, seconds));
           co_await send_state(sock, DISPLAY_RESULTS);
-          co_await read_state_nothrow(sock);  // IPERF_DONE, or the client closes
+          co_await asio::async_read(sock, asio::buffer(&state, 1), asio::cancel_after(session_timeout(), asio::as_tuple(asio::use_awaitable)));  // IPERF_DONE, or the client closes
 
           BOOST_LOG(info) << "Speed test: done, "sv << stats.packets << " packets sent to "sv << client.address().to_string();
         } catch (const std::exception &e) {
@@ -324,29 +358,50 @@ namespace speedtest {
         }
       }
 
+      /// Discard queued datagrams, e.g. connect messages a client re-sent after its test began.
+      void drain_udp() {
+        std::array<std::uint8_t, 2048> buf;
+        udp::endpoint from;
+        boost::system::error_code ec;
+        while (udp_sock.available(ec) > 0 && !ec) {
+          udp_sock.receive_from(asio::buffer(buf), from, 0, ec);
+        }
+      }
+
+      static bool is_connect_msg(const std::uint8_t *data, std::size_t n) {
+        if (n != 4) {
+          return false;
+        }
+        std::uint32_t value;
+        std::memcpy(&value, data, 4);
+        return boost::endian::little_to_native(value) == UDP_CONNECT_MSG || boost::endian::big_to_native(value) == UDP_CONNECT_MSG;
+      }
+
       /// Wait for iperf3's UDP connect datagram from the control connection's address and answer it.
-      asio::awaitable<udp::endpoint> wait_udp_connect(const asio::ip::address &peer) {
-        auto give_up = std::chrono::steady_clock::now() + SESSION_TIMEOUT;
+      /// std::nullopt when none arrives in time. Never throws, so it can race the control socket.
+      asio::awaitable<std::optional<udp::endpoint>> wait_udp_connect(const asio::ip::address &peer) {
+        auto give_up = std::chrono::steady_clock::now() + session_timeout();
         for (;;) {
           auto left = give_up - std::chrono::steady_clock::now();
           if (left <= 0s) {
-            throw session_error("no UDP connect datagram (is the UDP port blocked?)");
+            co_return std::nullopt;
           }
           std::array<std::uint8_t, 2048> buf;
           udp::endpoint from;
           auto [ec, n] = co_await udp_sock.async_receive_from(asio::buffer(buf), from, asio::cancel_after(left, asio::as_tuple(asio::use_awaitable)));
           if (ec == asio::error::operation_aborted) {
-            throw session_error("no UDP connect datagram (is the UDP port blocked?)");
+            co_return std::nullopt;
           }
-          if (ec || n < 4 || net::normalize_address(from.address()) != peer) {
+          if (ec || !is_connect_msg(buf.data(), n) || net::normalize_address(from.address()) != peer) {
             // Receive errors (Windows reports ICMP "port unreachable" from earlier tests here),
-            // stale datagrams, or someone else.
+            // other datagrams, or someone else.
             continue;
           }
           // iperf3 writes this 32-bit value in the sender's byte order, which is little endian
           // on every platform Pheme and Apollo run on.
           auto reply = boost::endian::native_to_little(UDP_CONNECT_REPLY);
-          co_await udp_sock.async_send_to(asio::buffer(&reply, 4), from, deadline());
+          boost::system::error_code send_ec;
+          udp_sock.send_to(asio::buffer(&reply, 4), from, 0, send_ec);
           co_return from;
         }
       }
@@ -431,12 +486,17 @@ namespace speedtest {
       tcp::acceptor acceptor;
       udp::socket udp_sock;
       std::atomic<bool> busy {false};
+      int unauthenticated = 0;  ///< connections still to show a ticket (io thread only)
       std::thread thread;
     };
   }  // namespace
 
   void accept_any_cookie_for_tests(bool accept) {
     any_cookie = accept;
+  }
+
+  void set_session_timeout_for_tests(std::chrono::milliseconds timeout) {
+    session_timeout_ms = timeout.count();
   }
 
   std::unique_ptr<platf::deinit_t> start_on(std::uint16_t port, net::af_e af) {

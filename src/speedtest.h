@@ -33,6 +33,9 @@ namespace speedtest {
   constexpr int MIN_LEN = 64;
   constexpr int MAX_LEN = 1500;
 
+  /// Longest wait for any single step of a test (control or UDP).
+  constexpr std::chrono::milliseconds SESSION_TIMEOUT {10'000};
+
   struct ticket_t {
     std::string ticket;
     std::uint16_t port;
@@ -80,6 +83,9 @@ namespace speedtest {
    *        stock iperf3 client, which sends a random cookie, exercise the server.
    */
   void accept_any_cookie_for_tests(bool accept);
+
+  /// Shorten SESSION_TIMEOUT. Tests only.
+  void set_session_timeout_for_tests(std::chrono::milliseconds timeout);
 
   /**
    * @brief Start the speed test server on the configured port (base port + PORT).

@@ -150,6 +150,7 @@ TEST(SpeedTestAccess, RequiresViewPermission) {
 // Server integration tests: the real iperf3 client against the built-in server.
 // They need C:\Tools\iperf3\iperf3.exe (or IPERF3 in the environment) and are skipped without it.
 
+#include <boost/endian/conversion.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <cstdio>
 #include <filesystem>
@@ -209,6 +210,7 @@ namespace {
     void TearDown() override {
       server.reset();
       speedtest::accept_any_cookie_for_tests(false);
+      speedtest::set_session_timeout_for_tests(speedtest::SESSION_TIMEOUT);
     }
 
     std::unique_ptr<platf::deinit_t> server;
@@ -278,4 +280,131 @@ TEST(SpeedTestInterop, DISABLED_Serve) {
   std::this_thread::sleep_for(std::chrono::seconds(seconds));
   server.reset();
   speedtest::accept_any_cookie_for_tests(false);
+}
+
+// Review fixes: a raw client to drive the server into specific states.
+namespace {
+  struct raw_client_t {
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::socket tcp {io};
+    boost::asio::ip::udp::socket udp {io};
+
+    void connect() {
+      tcp.connect({boost::asio::ip::make_address("127.0.0.1"), TEST_PORT});
+    }
+
+    void send_cookie(const std::string &cookie36) {
+      std::string cookie = cookie36;
+      cookie.push_back('\0');
+      boost::asio::write(tcp, boost::asio::buffer(cookie));
+    }
+
+    signed char read_state() {
+      signed char state = 0;
+      boost::asio::read(tcp, boost::asio::buffer(&state, 1));
+      return state;
+    }
+
+    void send_state(signed char state) {
+      boost::asio::write(tcp, boost::asio::buffer(&state, 1));
+    }
+
+    void send_json(const std::string &json) {
+      auto len = boost::endian::native_to_big(static_cast<std::uint32_t>(json.size()));
+      boost::asio::write(tcp, boost::asio::buffer(&len, 4));
+      boost::asio::write(tcp, boost::asio::buffer(json));
+    }
+
+    std::string read_json() {
+      std::uint32_t len;
+      boost::asio::read(tcp, boost::asio::buffer(&len, 4));
+      std::string json(boost::endian::big_to_native(len), '\0');
+      boost::asio::read(tcp, boost::asio::buffer(json));
+      return json;
+    }
+
+    void udp_connect() {
+      udp.open(boost::asio::ip::udp::v4());
+      udp.connect({boost::asio::ip::make_address("127.0.0.1"), TEST_PORT});
+      auto msg = boost::endian::native_to_little(std::uint32_t {0x36373839});
+      udp.send(boost::asio::buffer(&msg, 4));
+      std::uint32_t reply = 0;
+      udp.receive(boost::asio::buffer(&reply, 4));
+    }
+  };
+
+  const std::string PARAMS = R"({"udp":true,"reverse":true,"parallel":1,"bandwidth":1000000,"time":1,"len":1200})";
+}  // namespace
+
+TEST_F(SpeedTestServer, RealTicketIsAcceptedOverTheNetwork) {
+  auto ticket = speedtest::issue_ticket("uuid-net", boost::asio::ip::make_address("127.0.0.1"));
+  ASSERT_TRUE(ticket);
+  raw_client_t c;
+  c.connect();
+  c.send_cookie(ticket->ticket);
+  EXPECT_EQ(c.read_state(), 9);  // PARAM_EXCHANGE
+}
+
+TEST_F(SpeedTestServer, IdleConnectionDoesNotHoldTheSlot) {
+  speedtest::accept_any_cookie_for_tests(true);
+  raw_client_t idle;
+  idle.connect();  // never sends a cookie
+  std::this_thread::sleep_for(200ms);
+  auto r = run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 1M -t 1 -l 1200");
+  EXPECT_EQ(r.exit_code, 0) << r.output;
+}
+
+TEST_F(SpeedTestServer, CancelDuringUdpWaitFreesTheSlot) {
+  speedtest::accept_any_cookie_for_tests(true);
+  {
+    raw_client_t c;
+    c.connect();
+    c.send_cookie(std::string(36, 'a'));
+    ASSERT_EQ(c.read_state(), 9);
+    c.send_json(PARAMS);
+    ASSERT_EQ(c.read_state(), 10);  // CREATE_STREAMS: the server now waits for UDP
+    c.send_state(12);  // CLIENT_TERMINATE
+  }
+  std::this_thread::sleep_for(300ms);
+  auto r = run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 1M -t 1 -l 1200");
+  EXPECT_EQ(r.exit_code, 0) << r.output;
+}
+
+TEST_F(SpeedTestServer, StaleUdpConnectDoesNotHijackTheStream) {
+  speedtest::accept_any_cookie_for_tests(true);
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket stale(io, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), 0));
+  auto msg = boost::endian::native_to_little(std::uint32_t {0x36373839});
+  stale.send_to(boost::asio::buffer(&msg, 4), {boost::asio::ip::make_address("127.0.0.1"), TEST_PORT});
+  std::this_thread::sleep_for(100ms);
+
+  auto r = run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 5M -t 2 -l 1200 -J");
+  ASSERT_EQ(r.exit_code, 0) << r.output;
+  auto json = parse_json(r.output);
+  EXPECT_LT(json.get<double>("end.sum.lost_percent"), 1.0) << r.output;
+  EXPECT_NEAR(json.get<double>("end.sum.bits_per_second"), 5'000'000, 1'000'000) << r.output;
+}
+
+TEST_F(SpeedTestServer, ClientSilentAfterResultsFreesTheSlot) {
+  speedtest::accept_any_cookie_for_tests(true);
+  speedtest::set_session_timeout_for_tests(1s);
+  raw_client_t c;
+  c.connect();
+  c.send_cookie(std::string(36, 'a'));
+  ASSERT_EQ(c.read_state(), 9);
+  c.send_json(PARAMS);
+  ASSERT_EQ(c.read_state(), 10);
+  c.udp_connect();
+  ASSERT_EQ(c.read_state(), 1);
+  ASSERT_EQ(c.read_state(), 2);
+  std::this_thread::sleep_for(300ms);
+  c.send_state(4);  // TEST_END
+  ASSERT_EQ(c.read_state(), 13);
+  c.send_json(R"({"streams":[]})");
+  c.read_json();
+  ASSERT_EQ(c.read_state(), 14);
+  // Never send IPERF_DONE and keep the connection open.
+  std::this_thread::sleep_for(1500ms);
+  auto r = run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 1M -t 1 -l 1200");
+  EXPECT_EQ(r.exit_code, 0) << r.output;
 }
