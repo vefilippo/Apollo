@@ -266,3 +266,16 @@ TEST_F(SpeedTestServer, FreeAgainAfterClientVanishes) {
   auto r = run_iperf3("-c 127.0.0.1 -p 49022 -u -R -b 1M -t 1 -l 1200");
   EXPECT_EQ(r.exit_code, 0) << r.output;
 }
+
+// Manual interop check with Pheme's client (tests/speedtest in Pheme, test apolloServer):
+//   test_sunshine.exe --gtest_also_run_disabled_tests --gtest_filter=SpeedTestInterop.DISABLED_Serve
+// serves any cookie on port 49122 for SPEEDTEST_SERVE_SECONDS (default 60).
+TEST(SpeedTestInterop, DISABLED_Serve) {
+  speedtest::accept_any_cookie_for_tests(true);
+  auto server = speedtest::start_on(49122, net::IPV4);
+  ASSERT_TRUE(server);
+  auto seconds = std::getenv("SPEEDTEST_SERVE_SECONDS") ? std::atoi(std::getenv("SPEEDTEST_SERVE_SECONDS")) : 60;
+  std::this_thread::sleep_for(std::chrono::seconds(seconds));
+  server.reset();
+  speedtest::accept_any_cookie_for_tests(false);
+}
