@@ -1,0 +1,966 @@
+/**
+ * @file src/platform/windows/files.cpp
+ * @brief Definitions for file access as the normal signed-in user.
+ * @details Rules kept throughout: files are only opened while impersonating a normal-user token;
+ *          every opened file or folder is checked to really be on a local disk before it is used;
+ *          existing files are never replaced.
+ */
+// standard includes
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <format>
+#include <utility>
+
+// platform includes
+#include <Windows.h>
+#include <AclAPI.h>
+#include <KnownFolders.h>
+#include <sddl.h>
+#include <ShlObj.h>
+#include <winioctl.h>
+
+// local includes
+#include "files.h"
+#include "misc.h"
+#include "src/logging.h"
+
+using namespace std::literals;
+
+namespace platf {
+  HANDLE retrieve_users_token(bool elevated);
+}  // namespace platf
+
+namespace platf::files {
+  using api::error_e;
+  using api::result_t;
+
+  namespace {
+    constexpr DWORD SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    constexpr int MAX_NUMBERED_NAMES = 10000;
+    constexpr std::int64_t TICKS_PER_SECOND = 10'000'000;
+    constexpr std::int64_t UNIX_EPOCH_TICKS = 116'444'736'000'000'000;
+
+    class handle_t {
+    public:
+      handle_t() = default;
+
+      explicit handle_t(HANDLE handle):
+          handle(handle == INVALID_HANDLE_VALUE ? nullptr : handle) {
+      }
+
+      handle_t(handle_t &&other) noexcept:
+          handle(std::exchange(other.handle, nullptr)) {
+      }
+
+      handle_t &operator=(handle_t &&other) noexcept {
+        std::swap(handle, other.handle);
+        return *this;
+      }
+
+      ~handle_t() {
+        if (handle) {
+          CloseHandle(handle);
+        }
+      }
+
+      HANDLE get() const {
+        return handle;
+      }
+
+      explicit operator bool() const {
+        return handle != nullptr;
+      }
+
+    private:
+      HANDLE handle = nullptr;
+    };
+
+    /**
+     * Acts as the user on this thread until the end of the scope, also when an exception leaves it.
+     * Must not be nested: the inner one would end the outer one, so it refuses to start.
+     */
+    class impersonation_t {
+    public:
+      explicit impersonation_t(const user_token_t &token) {
+        if (token && !active && ImpersonateLoggedOnUser(token.get())) {
+          active = started = true;
+          // No "insert a disk" windows for empty card readers
+          SetThreadErrorMode(SEM_FAILCRITICALERRORS, &error_mode);
+        }
+      }
+
+      impersonation_t(const impersonation_t &) = delete;
+      impersonation_t &operator=(const impersonation_t &) = delete;
+
+      ~impersonation_t() {
+        if (!started) {
+          return;
+        }
+        active = false;
+        SetThreadErrorMode(error_mode, nullptr);
+        if (!RevertToSelf()) {
+          // The thread is stuck with an unknown identity. The only safe thing to do is stop.
+          BOOST_LOG(fatal) << "Failed to revert to self after impersonation: "sv << GetLastError();
+          std::abort();
+        }
+      }
+
+      explicit operator bool() const {
+        return started;
+      }
+
+    private:
+      static thread_local bool active;
+      bool started = false;
+      DWORD error_mode = 0;
+    };
+
+    thread_local bool impersonation_t::active = false;
+
+    error_e to_error(DWORD code) {
+      switch (code) {
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:
+        case ERROR_INVALID_DRIVE:
+        case ERROR_NOT_READY:
+        case ERROR_NO_MEDIA_IN_DRIVE:
+        case ERROR_DELETE_PENDING:
+        case ERROR_DIRECTORY:
+          return error_e::not_found;
+        case ERROR_ACCESS_DENIED:
+        case ERROR_PRIVILEGE_NOT_HELD:
+        case ERROR_BAD_IMPERSONATION_LEVEL:
+        case ERROR_WRITE_PROTECT:
+        case ERROR_VIRUS_INFECTED:
+          return error_e::access_denied;
+        case ERROR_SHARING_VIOLATION:
+        case ERROR_LOCK_VIOLATION:
+          return error_e::in_use;
+        case ERROR_DISK_FULL:
+        case ERROR_HANDLE_DISK_FULL:
+        case ERROR_DISK_QUOTA_EXCEEDED:
+        case ERROR_FILE_TOO_LARGE:
+          return error_e::disk_full;
+        case ERROR_INVALID_NAME:
+        case ERROR_BAD_PATHNAME:
+        case ERROR_FILENAME_EXCED_RANGE:
+        case ERROR_CANT_RESOLVE_FILENAME:
+        case ERROR_CANT_ACCESS_FILE:
+        case ERROR_INVALID_REPARSE_DATA:
+        case ERROR_REPARSE_TAG_INVALID:
+        case ERROR_REPARSE_TAG_MISMATCH:
+        case ERROR_SYMLINK_CLASS_DISABLED:
+        case ERROR_SYMLINK_NOT_SUPPORTED:
+          return error_e::bad_path;
+        default:
+          return error_e::failed;
+      }
+    }
+
+    std::unexpected<error_e> last_error() {
+      return std::unexpected(to_error(GetLastError()));
+    }
+
+    bool drive_letter(wchar_t c) {
+      return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+    }
+
+    UINT drive_type(wchar_t letter) {
+      const wchar_t root[] {letter, L':', L'\\', 0};
+      return GetDriveTypeW(root);
+    }
+
+    /// The form that Windows uses as it is: no length limit, device names or other rewriting.
+    std::wstring verbatim(const std::string &path) {
+      return L"\\\\?\\" + from_utf8(path);
+    }
+
+    std::string join(const std::string &dir, const std::string &name) {
+      return dir.ends_with('\\') ? dir + name : dir + '\\' + name;
+    }
+
+    // Only in the driver kit headers
+    struct reparse_data_t {
+      ULONG tag;
+      USHORT length;
+      USHORT reserved;
+      USHORT target_offset;
+      USHORT target_length;
+      USHORT print_offset;
+      USHORT print_length;
+
+      union {
+        struct {
+          ULONG flags;
+          WCHAR names[1];
+        } symlink;
+
+        struct {
+          WCHAR names[1];
+        } mount_point;
+      };
+    };
+
+    /**
+     * Whether a symbolic link or junction points straight at something that isn't a local drive.
+     * Reads the link itself without following it, so nothing is sent anywhere.
+     */
+    bool leads_off_disk(const std::wstring &link) {
+      handle_t handle {CreateFileW(link.c_str(), FILE_READ_ATTRIBUTES, SHARE_ALL, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+      if (!handle) {
+        return false;
+      }
+
+      alignas(reparse_data_t) std::array<std::byte, MAXIMUM_REPARSE_DATA_BUFFER_SIZE> buffer {};
+      DWORD size;
+      if (!DeviceIoControl(handle.get(), FSCTL_GET_REPARSE_POINT, nullptr, 0, buffer.data(), buffer.size(), &size, nullptr)) {
+        return false;
+      }
+
+      auto data = reinterpret_cast<const reparse_data_t *>(buffer.data());
+      const WCHAR *names;
+      if (data->tag == IO_REPARSE_TAG_SYMLINK) {
+        if (data->symlink.flags & 1) {  // SYMLINK_FLAG_RELATIVE
+          return false;
+        }
+        names = data->symlink.names;
+      } else if (data->tag == IO_REPARSE_TAG_MOUNT_POINT) {
+        names = data->mount_point.names;
+      } else {
+        return false;  // not a link: cloud placeholder, compressed file...
+      }
+
+      auto names_start = (std::size_t) ((const std::byte *) names - buffer.data());
+      if (names_start + data->target_offset + data->target_length > size) {
+        return true;
+      }
+      std::wstring_view target {names + data->target_offset / sizeof(WCHAR), data->target_length / sizeof(WCHAR)};
+      if (!target.starts_with(L"\\??\\")) {
+        return true;
+      }
+      target.remove_prefix(4);
+      if (target.starts_with(L"Volume{")) {
+        return false;
+      }
+      return target.size() < 2 || !drive_letter(target[0]) || target[1] != L':' || drive_type(target[0]) == DRIVE_REMOTE;
+    }
+
+    /// Refuse a valid path that isn't on a local drive, before opening it.
+    std::optional<error_e> check_before_open(const std::string &path) {
+      if (!api::valid_path(path)) {
+        return error_e::bad_path;
+      }
+
+      auto wide = verbatim(path);
+      switch (drive_type(wide[4])) {
+        case DRIVE_FIXED:
+        case DRIVE_REMOVABLE:
+        case DRIVE_CDROM:
+        case DRIVE_RAMDISK:
+          break;
+        case DRIVE_NO_ROOT_DIR:
+          return error_e::not_found;
+        default:
+          return error_e::bad_path;
+      }
+
+      // Look at each folder on the way for a link that leads to the network. This misses links
+      // behind links, which check_opened() catches.
+      for (std::size_t end = 6; end != wide.npos;) {
+        end = wide.find(L'\\', end + 1);
+        auto part = wide.substr(0, end);
+        auto attributes = GetFileAttributesW(part.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+          continue;
+        }
+        if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) && leads_off_disk(part)) {
+          return error_e::bad_path;
+        }
+      }
+      return std::nullopt;
+    }
+
+    /// Where an open file or folder really is; empty if that isn't on a drive letter.
+    std::wstring final_path(HANDLE handle) {
+      for (DWORD flags : {FILE_NAME_NORMALIZED, FILE_NAME_OPENED}) {
+        std::wstring path(1024, L'\0');
+        auto length = GetFinalPathNameByHandleW(handle, path.data(), path.size(), flags | VOLUME_NAME_DOS);
+        if (length >= path.size()) {
+          path.resize(length + 1);
+          length = GetFinalPathNameByHandleW(handle, path.data(), path.size(), flags | VOLUME_NAME_DOS);
+        }
+        if (length == 0 || length >= path.size()) {
+          continue;
+        }
+        path.resize(length);
+        if (path.size() >= 7 && path.starts_with(L"\\\\?\\") && drive_letter(path[4]) && path[5] == L':' && path[6] == L'\\') {
+          return path;
+        }
+        return {};
+      }
+      return {};
+    }
+
+  }  // namespace
+
+  std::optional<error_e> check_opened(HANDLE handle) {
+    if (GetFileType(handle) != FILE_TYPE_DISK) {
+      return error_e::bad_path;
+    }
+    FILE_REMOTE_PROTOCOL_INFO remote;
+    if (GetFileInformationByHandleEx(handle, FileRemoteProtocolInfo, &remote, sizeof(remote))) {
+      return error_e::bad_path;  // only answered for network files
+    }
+    auto path = final_path(handle);
+    if (path.empty() || drive_type(path[4]) == DRIVE_REMOTE) {
+      return error_e::bad_path;
+    }
+    return std::nullopt;
+  }
+
+  namespace {
+    struct opened_t {
+      handle_t handle;
+      BY_HANDLE_FILE_INFORMATION info;
+
+      std::uint64_t size() const {
+        return ((std::uint64_t) info.nFileSizeHigh << 32) | info.nFileSizeLow;
+      }
+
+      std::int64_t modified() const {
+        return ((std::int64_t) info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime;
+      }
+
+      std::string tag() const {
+        return api::make_tag(size(), modified());
+      }
+    };
+
+    /// Open an existing file or folder. Must be called while impersonating.
+    result_t<opened_t> open_existing(const std::string &path, DWORD access, bool folder) {
+      if (auto error = check_before_open(path)) {
+        return std::unexpected(*error);
+      }
+
+      opened_t opened;
+      // SECURITY_IDENTIFICATION: a pipe behind a link must not get to act as the user
+      opened.handle = handle_t {CreateFileW(verbatim(path).c_str(), access, SHARE_ALL, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr)};
+      if (!opened.handle) {
+        return last_error();
+      }
+      if (auto error = check_opened(opened.handle.get())) {
+        return std::unexpected(*error);
+      }
+      if (!GetFileInformationByHandle(opened.handle.get(), &opened.info)) {
+        return last_error();
+      }
+      if (!!(opened.info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != folder) {
+        return std::unexpected(error_e::not_found);
+      }
+      return opened;
+    }
+
+    template<class T>
+    std::vector<std::byte> token_info(HANDLE token, TOKEN_INFORMATION_CLASS what) {
+      DWORD size = 0;
+      GetTokenInformation(token, what, nullptr, 0, &size);
+      std::vector<std::byte> buffer(std::max<std::size_t>(size, sizeof(T)));
+      if (!GetTokenInformation(token, what, buffer.data(), buffer.size(), &size)) {
+        buffer.clear();
+      }
+      return buffer;
+    }
+
+    /// Groups that give more than a normal user's rights.
+    bool powerful_group(PSID sid) {
+      if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) {
+        return true;
+      }
+
+      auto authority = GetSidIdentifierAuthority(sid)->Value[5];
+      auto count = *GetSidSubAuthorityCount(sid);
+      if (authority != 5 || count == 0) {
+        return false;
+      }
+      auto first = *GetSidSubAuthority(sid, 0);
+      auto last = *GetSidSubAuthority(sid, count - 1);
+
+      if (first == SECURITY_BUILTIN_DOMAIN_RID && count == 2) {
+        switch (last) {
+          case DOMAIN_ALIAS_RID_POWER_USERS:
+          case DOMAIN_ALIAS_RID_ACCOUNT_OPS:
+          case DOMAIN_ALIAS_RID_SYSTEM_OPS:
+          case DOMAIN_ALIAS_RID_PRINT_OPS:
+          case DOMAIN_ALIAS_RID_BACKUP_OPS:
+          case DOMAIN_ALIAS_RID_REPLICATOR:
+          case DOMAIN_ALIAS_RID_NETWORK_CONFIGURATION_OPS:
+            return true;
+          default:
+            return false;
+        }
+      }
+      if (first == SECURITY_NT_NON_UNIQUE) {
+        switch (last) {
+          case DOMAIN_GROUP_RID_ADMINS:
+          case DOMAIN_GROUP_RID_CONTROLLERS:
+          case DOMAIN_GROUP_RID_CERT_ADMINS:
+          case DOMAIN_GROUP_RID_SCHEMA_ADMINS:
+          case DOMAIN_GROUP_RID_ENTERPRISE_ADMINS:
+          case DOMAIN_GROUP_RID_POLICY_ADMINS:
+            return true;
+          default:
+            return false;
+        }
+      }
+      return count == 1 && first == 114;  // local account and member of Administrators
+    }
+
+    user_token_t own(HANDLE handle) {
+      return user_token_t {handle, [](void *handle) {
+                             if (handle) {
+                               CloseHandle(handle);
+                             }
+                           }};
+    }
+
+    /// New files belong to the user, not to Administrators, and the user can open them.
+    bool set_file_defaults(HANDLE token) {
+      auto user_info = token_info<TOKEN_USER>(token, TokenUser);
+      if (user_info.empty()) {
+        return false;
+      }
+      auto user = reinterpret_cast<TOKEN_USER *>(user_info.data())->User.Sid;
+
+      TOKEN_OWNER owner {user};
+      if (!SetTokenInformation(token, TokenOwner, &owner, sizeof(owner))) {
+        return false;
+      }
+
+      std::array<std::byte, SECURITY_MAX_SID_SIZE> system;
+      DWORD system_size = system.size();
+      if (!CreateWellKnownSid(WinLocalSystemSid, nullptr, system.data(), &system_size)) {
+        return false;
+      }
+
+      EXPLICIT_ACCESSW access[2] {};
+      for (auto &entry : access) {
+        entry.grfAccessPermissions = GENERIC_ALL;
+        entry.grfAccessMode = SET_ACCESS;
+        entry.grfInheritance = NO_INHERITANCE;
+      }
+      BuildTrusteeWithSidW(&access[0].Trustee, user);
+      BuildTrusteeWithSidW(&access[1].Trustee, system.data());
+
+      PACL acl = nullptr;
+      if (SetEntriesInAclW(2, access, nullptr, &acl) != ERROR_SUCCESS) {
+        return false;
+      }
+      TOKEN_DEFAULT_DACL dacl {acl};
+      auto done = SetTokenInformation(token, TokenDefaultDacl, &dacl, sizeof(dacl) + acl->AclSize);
+      LocalFree(acl);
+      return done;
+    }
+
+    user_token_t reduce(HANDLE token) {
+      auto groups_info = token_info<TOKEN_GROUPS>(token, TokenGroups);
+      if (groups_info.empty()) {
+        return {};
+      }
+      auto groups = reinterpret_cast<TOKEN_GROUPS *>(groups_info.data());
+      std::vector<SID_AND_ATTRIBUTES> disable;
+      for (DWORD i = 0; i < groups->GroupCount; ++i) {
+        if (powerful_group(groups->Groups[i].Sid)) {
+          disable.push_back({groups->Groups[i].Sid, 0});
+        }
+      }
+
+      HANDLE handle = nullptr;
+      if (!CreateRestrictedToken(token, DISABLE_MAX_PRIVILEGE | LUA_TOKEN, disable.size(), disable.data(), 0, nullptr, 0, nullptr, &handle)) {
+        BOOST_LOG(warning) << "Files: couldn't derive a normal user's token: "sv << GetLastError();
+        return {};
+      }
+      auto reduced = own(handle);
+
+      std::array<std::byte, SECURITY_MAX_SID_SIZE> medium;
+      DWORD medium_size = medium.size();
+      TOKEN_MANDATORY_LABEL label {{medium.data(), SE_GROUP_INTEGRITY}};
+      if (
+        !CreateWellKnownSid(WinMediumLabelSid, nullptr, medium.data(), &medium_size) ||
+        !SetTokenInformation(handle, TokenIntegrityLevel, &label, sizeof(label) + medium_size) ||
+        !set_file_defaults(handle)
+      ) {
+        BOOST_LOG(warning) << "Files: couldn't limit the derived user token: "sv << GetLastError();
+        return {};
+      }
+      return reduced;
+    }
+
+    std::string drive_label(wchar_t letter, const wchar_t *volume_name) {
+      auto drive = std::string {(char) letter} + ':';
+      return *volume_name ? std::format("{} ({})", to_utf8(volume_name), drive) : drive;
+    }
+
+    /// Remove what a crash left behind in a folder, given its final path.
+    void remove_stale_uploads(const std::wstring &folder) {
+      FILETIME now_time;
+      GetSystemTimeAsFileTime(&now_time);
+      auto now = ((std::int64_t) now_time.dwHighDateTime << 32) | now_time.dwLowDateTime;
+      auto max_age = std::chrono::duration_cast<std::chrono::seconds>(api::STALE_TEMP_AGE).count() * TICKS_PER_SECOND;
+
+      auto prefix = from_utf8(api::TEMP_PREFIX);
+      auto suffix = from_utf8(api::TEMP_SUFFIX);
+      WIN32_FIND_DATAW found;
+      auto search = FindFirstFileW((folder + prefix + L"*" + suffix).c_str(), &found);
+      if (search == INVALID_HANDLE_VALUE) {
+        return;
+      }
+      do {
+        // Exactly our own form, so nothing of the user's is ever taken for a leftover
+        std::wstring_view name {found.cFileName};
+        constexpr DWORD unlike_ours = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+        if (
+          name.size() != prefix.size() + 32 + suffix.size() || !name.starts_with(prefix) || !name.ends_with(suffix) ||
+          name.substr(prefix.size(), 32).find_first_not_of(L"0123456789abcdef") != name.npos ||
+          !(found.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) || (found.dwFileAttributes & unlike_ours)
+        ) {
+          continue;
+        }
+        auto modified = ((std::int64_t) found.ftLastWriteTime.dwHighDateTime << 32) | found.ftLastWriteTime.dwLowDateTime;
+        if (now - modified > max_age) {
+          DeleteFileW((folder + found.cFileName).c_str());  // fails for one that is still open
+        }
+      } while (FindNextFileW(search, &found));
+      FindClose(search);
+    }
+
+    class file_sink_t: public api::sink_t {
+    public:
+      file_sink_t(user_token_t token, handle_t file, std::string dir, std::string name):
+          token(std::move(token)),
+          file(std::move(file)),
+          dir(std::move(dir)),
+          name(std::move(name)) {
+      }
+
+      ~file_sink_t() override {
+        remove();
+      }
+
+      std::optional<error_e> write(std::uint64_t offset, std::string_view bytes) override {
+        while (!bytes.empty()) {
+          OVERLAPPED at {};
+          at.Offset = (DWORD) offset;
+          at.OffsetHigh = (DWORD) (offset >> 32);
+          DWORD written = 0;
+          if (!WriteFile(file.get(), bytes.data(), bytes.size(), &written, &at)) {
+            return to_error(GetLastError());
+          }
+          if (written == 0) {
+            return error_e::failed;
+          }
+          bytes.remove_prefix(written);
+          offset += written;
+        }
+        return std::nullopt;
+      }
+
+      result_t<api::finished_t> finish() override {
+        impersonation_t user {token};
+        if (!user) {
+          return std::unexpected(error_e::access_denied);
+        }
+
+        auto temp = final_path(file.get());
+        if (temp.empty()) {
+          return std::unexpected(error_e::bad_path);
+        }
+        if (auto error = mark_from_internet(temp)) {
+          return std::unexpected(*error);
+        }
+        if (!set_attributes(FILE_ATTRIBUTE_ARCHIVE)) {
+          return last_error();
+        }
+
+        auto folder = temp.substr(0, temp.rfind(L'\\') + 1);
+        DWORD code = ERROR_ALREADY_EXISTS;
+        for (int n = 0; n < MAX_NUMBERED_NAMES; ++n) {
+          auto used_name = api::numbered_name(name, n);
+          code = rename(folder + from_utf8(used_name));
+          if (code == ERROR_SUCCESS) {
+            file = {};
+            return api::finished_t {used_name, join(dir, used_name)};
+          }
+          if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) {
+            break;
+          }
+        }
+        set_attributes(FILE_ATTRIBUTE_HIDDEN);
+        return std::unexpected(to_error(code));
+      }
+
+      void discard(api::end_e) override {
+        remove();
+      }
+
+    private:
+      // Uses only the open handle, so it needs no impersonation.
+      void remove() {
+        if (!file) {
+          return;
+        }
+        FILE_DISPOSITION_INFO disposition {TRUE};
+        if (!SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof(disposition))) {
+          BOOST_LOG(warning) << "Files: couldn't remove an unfinished upload: "sv << GetLastError();
+        }
+        file = {};
+      }
+
+      bool set_attributes(DWORD attributes) {
+        FILE_BASIC_INFO info {};  // zero times mean "leave as it is"
+        info.FileAttributes = attributes;
+        return SetFileInformationByHandle(file.get(), FileBasicInfo, &info, sizeof(info));
+      }
+
+      /// Checks for an existing file and renames in one atomic step.
+      DWORD rename(const std::wstring &target) {
+        auto bytes = target.size() * sizeof(wchar_t);
+        std::vector<std::max_align_t> buffer((sizeof(FILE_RENAME_INFO) + bytes) / sizeof(std::max_align_t) + 1);
+        auto info = reinterpret_cast<FILE_RENAME_INFO *>(buffer.data());
+        info->ReplaceIfExists = FALSE;
+        info->RootDirectory = nullptr;
+        info->FileNameLength = bytes;
+        std::copy(target.begin(), target.end(), info->FileName);
+        if (SetFileInformationByHandle(file.get(), FileRenameInfo, info, sizeof(FILE_RENAME_INFO) + bytes)) {
+          return ERROR_SUCCESS;
+        }
+        return GetLastError();
+      }
+
+      /// Windows warns before running a program that has this mark.
+      std::optional<error_e> mark_from_internet(const std::wstring &temp) {
+        DWORD flags = 0;
+        if (GetVolumeInformationByHandleW(file.get(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) && !(flags & FILE_NAMED_STREAMS)) {
+          return std::nullopt;  // FAT or exFAT
+        }
+        handle_t stream {CreateFileW((temp + L":Zone.Identifier").c_str(), GENERIC_WRITE, SHARE_ALL, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)};
+        constexpr auto mark = "[ZoneTransfer]\r\nZoneId=3\r\n"sv;
+        DWORD written = 0;
+        if (!stream || !WriteFile(stream.get(), mark.data(), mark.size(), &written, nullptr) || written != mark.size()) {
+          return to_error(GetLastError());
+        }
+        return std::nullopt;
+      }
+
+      user_token_t token;
+      handle_t file;
+      std::string dir;
+      std::string name;
+    };
+  }  // namespace
+
+  result_t<token_facts_t> inspect_token(HANDLE token) {
+    token_facts_t facts {};
+    DWORD size;
+
+    TOKEN_ELEVATION elevation;
+    if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) || !GetTokenInformation(token, TokenElevationType, &facts.elevation_type, sizeof(facts.elevation_type), &size)) {
+      return std::unexpected(error_e::failed);
+    }
+    facts.elevated = elevation.TokenIsElevated;
+
+    auto user = token_info<TOKEN_USER>(token, TokenUser);
+    auto groups_info = token_info<TOKEN_GROUPS>(token, TokenGroups);
+    auto label = token_info<TOKEN_MANDATORY_LABEL>(token, TokenIntegrityLevel);
+    if (user.empty() || groups_info.empty() || label.empty()) {
+      return std::unexpected(error_e::failed);
+    }
+
+    auto user_sid = reinterpret_cast<TOKEN_USER *>(user.data())->User.Sid;
+    facts.service_account = IsWellKnownSid(user_sid, WinLocalSystemSid) || IsWellKnownSid(user_sid, WinLocalServiceSid) || IsWellKnownSid(user_sid, WinNetworkServiceSid);
+
+    auto groups = reinterpret_cast<TOKEN_GROUPS *>(groups_info.data());
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+      auto &group = groups->Groups[i];
+      if (IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) && (group.Attributes & SE_GROUP_ENABLED) && !(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY)) {
+        facts.administrator = true;
+      }
+    }
+
+    auto label_sid = reinterpret_cast<TOKEN_MANDATORY_LABEL *>(label.data())->Label.Sid;
+    facts.integrity = *GetSidSubAuthority(label_sid, *GetSidSubAuthorityCount(label_sid) - 1);
+    return facts;
+  }
+
+  bool must_reduce(const token_facts_t &facts) {
+    return facts.elevated || facts.elevation_type == TokenElevationTypeFull || facts.administrator || facts.integrity >= SECURITY_MANDATORY_HIGH_RID;
+  }
+
+  user_token_t normal_user_token(HANDLE token) {
+    auto facts = inspect_token(token);
+    if (!facts || facts->service_account) {
+      return {};
+    }
+
+    // A copy with full access to change it; not possible for a token that only identifies a user
+    HANDLE copy = nullptr;
+    DuplicateTokenEx(token, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &copy);
+    auto source = own(copy);
+
+    if (!must_reduce(*facts)) {
+      return source;
+    }
+
+    auto reduced = reduce(source ? source.get() : token);
+    if (!reduced) {
+      return {};
+    }
+    // Trust only what the new token says about itself
+    auto now = inspect_token(reduced.get());
+    if (!now || now->elevated || now->administrator || now->integrity > SECURITY_MANDATORY_MEDIUM_PLUS_RID) {
+      BOOST_LOG(warning) << "Files: the derived user token still has too many rights"sv;
+      return {};
+    }
+    return reduced;
+  }
+
+  result_t<user_token_t> console_user_token() {
+    auto raw = own(retrieve_users_token(false));
+    if (!raw) {
+      return std::unexpected(error_e::no_user);
+    }
+    auto token = normal_user_token(raw.get());
+    if (!token) {
+      return std::unexpected(error_e::access_denied);
+    }
+    return token;
+  }
+
+  result_t<std::vector<api::place_t>> places(const user_token_t &token) {
+    impersonation_t user {token};
+    if (!user) {
+      return std::unexpected(error_e::access_denied);
+    }
+
+    std::vector<api::place_t> places;
+    const std::pair<const char *, const KNOWNFOLDERID *> folders[] {
+      {"desktop", &FOLDERID_Desktop},
+      {"documents", &FOLDERID_Documents},
+      {"downloads", &FOLDERID_Downloads},
+      {"pictures", &FOLDERID_Pictures},
+      {"videos", &FOLDERID_Videos},
+      {"music", &FOLDERID_Music},
+    };
+    for (auto &[kind, id] : folders) {
+      PWSTR wide = nullptr;
+      // DONT_VERIFY: Windows would contact the server of a folder that was moved to a network share
+      if (SUCCEEDED(SHGetKnownFolderPath(*id, KF_FLAG_DONT_VERIFY, token.get(), &wide))) {
+        auto path = to_utf8(wide);
+        if (open_existing(path, FILE_READ_ATTRIBUTES, true)) {
+          places.push_back({kind, path, path.substr(path.rfind('\\') + 1)});
+        }
+      }
+      CoTaskMemFree(wide);
+    }
+
+    auto drives = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+      wchar_t letter = L'A' + i;
+      if (!(drives & (1 << i))) {
+        continue;
+      }
+      auto type = drive_type(letter);
+      if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) {
+        continue;
+      }
+      const wchar_t root[] {letter, L':', L'\\', 0};
+      wchar_t volume_name[MAX_PATH + 1] {};
+      if (!GetVolumeInformationW(root, volume_name, MAX_PATH + 1, nullptr, nullptr, nullptr, nullptr, 0)) {
+        continue;
+      }
+      places.push_back({"drive", to_utf8(root), drive_label(letter, volume_name)});
+    }
+
+    return places;
+  }
+
+  result_t<api::listing_t> list(const user_token_t &token, const std::string &path, std::uint64_t offset, std::uint64_t limit) {
+    struct found_t {
+      std::wstring name;
+      DWORD attributes;
+      std::uint64_t size;
+      std::int64_t modified;
+
+      bool dir() const {
+        return attributes & FILE_ATTRIBUTE_DIRECTORY;
+      }
+    };
+
+    std::vector<found_t> found;
+    {
+      impersonation_t user {token};
+      if (!user) {
+        return std::unexpected(error_e::access_denied);
+      }
+      auto folder = open_existing(path, FILE_LIST_DIRECTORY | SYNCHRONIZE, true);
+      if (!folder) {
+        return std::unexpected(folder.error());
+      }
+
+      std::vector<std::max_align_t> buffer(65536 / sizeof(std::max_align_t));
+      while (GetFileInformationByHandleEx(folder->handle.get(), FileFullDirectoryInfo, buffer.data(), 65536)) {
+        auto at = reinterpret_cast<const std::byte *>(buffer.data());
+        while (true) {
+          auto entry = reinterpret_cast<const FILE_FULL_DIR_INFO *>(at);
+          std::wstring name {entry->FileName, entry->FileNameLength / sizeof(wchar_t)};
+          if (name != L"." && name != L"..") {
+            found.push_back({std::move(name), entry->FileAttributes, (std::uint64_t) entry->EndOfFile.QuadPart, entry->LastWriteTime.QuadPart});
+          }
+          if (entry->NextEntryOffset == 0) {
+            break;
+          }
+          at += entry->NextEntryOffset;
+        }
+      }
+      auto code = GetLastError();
+      // A drive without any entry answers "not found"
+      if (code != ERROR_NO_MORE_FILES && code != ERROR_FILE_NOT_FOUND) {
+        return std::unexpected(to_error(code));
+      }
+    }
+
+    std::ranges::sort(found, [](const found_t &a, const found_t &b) {
+      if (a.dir() != b.dir()) {
+        return a.dir();
+      }
+      auto order = CompareStringOrdinal(a.name.data(), a.name.size(), b.name.data(), b.name.size(), TRUE);
+      return order == CSTR_EQUAL ? a.name < b.name : order == CSTR_LESS_THAN;
+    });
+
+    api::listing_t listing;
+    if (path.size() > 3) {
+      listing.parent = path.substr(0, std::max<std::size_t>(path.rfind('\\'), 2));
+      if (listing.parent->size() == 2) {
+        *listing.parent += '\\';
+      }
+    }
+    listing.total = found.size();
+    auto begin = std::min<std::uint64_t>(offset, found.size());
+    auto end = begin + std::min<std::uint64_t>(limit, found.size() - begin);
+    for (auto i = begin; i < end; ++i) {
+      auto &entry = found[i];
+      auto ticks = entry.modified - UNIX_EPOCH_TICKS;
+      listing.entries.push_back({
+        to_utf8(entry.name),
+        entry.dir(),
+        entry.dir() ? 0 : entry.size,
+        ticks / TICKS_PER_SECOND - (ticks % TICKS_PER_SECOND < 0),
+        (entry.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0,
+      });
+    }
+    return listing;
+  }
+
+  result_t<api::stat_t> stat(const user_token_t &token, const std::string &path) {
+    impersonation_t user {token};
+    if (!user) {
+      return std::unexpected(error_e::access_denied);
+    }
+    // Asks for the content too, so a file that can't be read is refused here already
+    auto file = open_existing(path, GENERIC_READ, false);
+    if (!file) {
+      return std::unexpected(file.error());
+    }
+    return api::stat_t {path.substr(path.rfind('\\') + 1), file->size(), file->tag()};
+  }
+
+  result_t<api::piece_t> read(const user_token_t &token, const std::string &path, const std::string &tag, std::uint64_t offset, std::uint64_t length) {
+    impersonation_t user {token};
+    if (!user) {
+      return std::unexpected(error_e::access_denied);
+    }
+    auto file = open_existing(path, GENERIC_READ, false);
+    if (!file) {
+      return std::unexpected(file.error());
+    }
+    if (file->tag() != tag) {
+      return std::unexpected(error_e::changed);
+    }
+
+    api::piece_t piece;
+    piece.file_size = file->size();
+    if (offset < piece.file_size) {
+      piece.bytes.resize(std::min({length, piece.file_size - offset, api::MAX_CHUNK}));
+    }
+    for (std::size_t done = 0; done < piece.bytes.size();) {
+      OVERLAPPED at {};
+      at.Offset = (DWORD) (offset + done);
+      at.OffsetHigh = (DWORD) ((offset + done) >> 32);
+      DWORD count = 0;
+      if (!ReadFile(file->handle.get(), piece.bytes.data() + done, piece.bytes.size() - done, &count, &at) && GetLastError() != ERROR_HANDLE_EOF) {
+        return last_error();
+      }
+      if (count == 0) {
+        return std::unexpected(error_e::changed);  // cut shorter meanwhile
+      }
+      done += count;
+    }
+
+    // Written to while reading: the bytes may be of either version
+    if (!GetFileInformationByHandle(file->handle.get(), &file->info)) {
+      return last_error();
+    }
+    if (file->tag() != tag) {
+      return std::unexpected(error_e::changed);
+    }
+    return piece;
+  }
+
+  result_t<api::sink_ptr_t> open_upload(const user_token_t &token, const std::string &dir, const std::string &name, std::uint64_t size, const std::string &id) {
+    if (!api::valid_name(name)) {
+      return std::unexpected(error_e::bad_path);
+    }
+
+    std::unique_ptr<file_sink_t> sink;
+    {
+      impersonation_t user {token};
+      if (!user) {
+        return std::unexpected(error_e::access_denied);
+      }
+      auto folder = open_existing(dir, FILE_READ_ATTRIBUTES, true);
+      if (!folder) {
+        return std::unexpected(folder.error());
+      }
+      // From here on by its real path, so a link in dir can't be pointed elsewhere in between
+      auto real_dir = final_path(folder->handle.get());
+      if (real_dir.empty()) {
+        return std::unexpected(error_e::bad_path);
+      }
+      if (!real_dir.ends_with(L'\\')) {
+        real_dir += L'\\';
+      }
+
+      ULARGE_INTEGER available;
+      if (!GetDiskFreeSpaceExW(real_dir.c_str(), &available, nullptr, nullptr)) {
+        return last_error();
+      }
+      if (size > available.QuadPart) {
+        return std::unexpected(error_e::disk_full);
+      }
+
+      remove_stale_uploads(real_dir);
+
+      auto temp = real_dir + from_utf8(std::format("{}{}{}", api::TEMP_PREFIX, id, api::TEMP_SUFFIX));
+      handle_t file {CreateFileW(temp.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN, nullptr)};
+      if (!file) {
+        return last_error();
+      }
+      auto error = check_opened(file.get());
+      sink = std::make_unique<file_sink_t>(token, std::move(file), dir, name);
+      if (error) {
+        return std::unexpected(*error);  // the sink removes the file
+      }
+    }
+    return sink;
+  }
+}  // namespace platf::files
