@@ -217,8 +217,12 @@ namespace {
       };
     }
 
+    static files::upload_request_t request(const std::string &key, std::uint64_t size) {
+      return {key, "C:\\in", "a.txt", size, "me"};
+    }
+
     std::string start(const std::string &client, const std::string &key, std::uint64_t size) {
-      auto id = registry.start(client, key, size, factory());
+      auto id = registry.start(client, request(key, size), factory());
       EXPECT_TRUE(id);
       return id.value_or("");
     }
@@ -240,9 +244,9 @@ TEST_F(FilesUploads, WholeUpload) {
   auto id = start("a", "k", 6);
   EXPECT_EQ(id.size(), 32);
   EXPECT_EQ(id.find_first_not_of("0123456789abcdef"), id.npos);
-  EXPECT_EQ(registry.chunk("a", id, 0, "abc"), 3);
-  EXPECT_EQ(registry.chunk("a", id, 3, "def"), 6);
-  auto done = registry.finish("a", id);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abc"), 3);
+  EXPECT_EQ(registry.chunk("a", id, "me", 3, "def"), 6);
+  auto done = registry.finish("a", id, "me");
   ASSERT_TRUE(done);
   EXPECT_EQ(done->name, "a.txt");
   EXPECT_EQ(done->path, "C:\\a.txt");
@@ -267,9 +271,9 @@ TEST_F(FilesUploads, SameKeyAtTheSameTime) {
     return std::make_unique<fake_sink_t>(disk);
   };
   std::thread other([&]() {
-    first = registry.start("a", "k", 1, slow).value_or("");
+    first = registry.start("a", request("k", 1), slow).value_or("");
   });
-  auto second = registry.start("a", "k", 1, slow).value_or("?");
+  auto second = registry.start("a", request("k", 1), slow).value_or("?");
   other.join();
   EXPECT_EQ(first, second);
   EXPECT_EQ(disk.opened, 1);
@@ -279,23 +283,23 @@ TEST_F(FilesUploads, FailedStartCanBeRepeated) {
   auto fail = [](const std::string &) -> files::result_t<files::sink_ptr_t> {
     return std::unexpected(error_e::disk_full);
   };
-  EXPECT_EQ(registry.start("a", "k", 1, fail).error(), error_e::disk_full);
+  EXPECT_EQ(registry.start("a", request("k", 1), fail).error(), error_e::disk_full);
   auto explode = [](const std::string &) -> files::result_t<files::sink_ptr_t> {
     throw std::runtime_error("x");
   };
-  EXPECT_EQ(registry.start("a", "k", 1, explode).error(), error_e::failed);
+  EXPECT_EQ(registry.start("a", request("k", 1), explode).error(), error_e::failed);
   start("a", "k", 1);
   EXPECT_EQ(disk.opened, 1);
 }
 
 TEST_F(FilesUploads, Offsets) {
   auto id = start("a", "k", 10);
-  auto ahead = registry.chunk("a", id, 1, "x");
+  auto ahead = registry.chunk("a", id, "me", 1, "x");
   expect_error(ahead, error_e::bad_offset);
   EXPECT_EQ(ahead.error().received, 0);
 
-  EXPECT_EQ(registry.chunk("a", id, 0, "abcd"), 4);
-  auto repeated = registry.chunk("a", id, 0, "abcd");
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abcd"), 4);
+  auto repeated = registry.chunk("a", id, "me", 0, "abcd");
   expect_error(repeated, error_e::bad_offset);
   EXPECT_EQ(repeated.error().received, 4);
   EXPECT_EQ(disk.content, "abcd");
@@ -303,54 +307,54 @@ TEST_F(FilesUploads, Offsets) {
 
 TEST_F(FilesUploads, MoreThanSize) {
   auto id = start("a", "k", 3);
-  expect_error(registry.chunk("a", id, 0, "abcd"), error_e::bad_request);
-  EXPECT_EQ(registry.chunk("a", id, 0, "abc"), 3);
-  expect_error(registry.chunk("a", id, 3, "d"), error_e::bad_request);
+  expect_error(registry.chunk("a", id, "me", 0, "abcd"), error_e::bad_request);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abc"), 3);
+  expect_error(registry.chunk("a", id, "me", 3, "d"), error_e::bad_request);
   EXPECT_EQ(disk.content, "abc");
 }
 
 TEST_F(FilesUploads, ChunkSizeLimit) {
   auto id = start("a", "k", 20'000'000);
   std::string bytes(files::MAX_CHUNK + 1, 'x');
-  expect_error(registry.chunk("a", id, 0, bytes), error_e::too_large);
+  expect_error(registry.chunk("a", id, "me", 0, bytes), error_e::too_large);
   bytes.pop_back();
-  EXPECT_EQ(registry.chunk("a", id, 0, bytes), files::MAX_CHUNK);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, bytes), files::MAX_CHUNK);
 }
 
 TEST_F(FilesUploads, FinishEarlyAndTwice) {
   auto id = start("a", "k", 3);
-  EXPECT_EQ(registry.finish("a", id).error(), error_e::bad_request);
-  EXPECT_EQ(registry.chunk("a", id, 0, "abc"), 3);
-  auto once = registry.finish("a", id);
-  auto twice = registry.finish("a", id);
+  EXPECT_EQ(registry.finish("a", id, "me").error(), error_e::bad_request);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abc"), 3);
+  auto once = registry.finish("a", id, "me");
+  auto twice = registry.finish("a", id, "me");
   ASSERT_TRUE(once && twice);
   EXPECT_EQ(once->path, twice->path);
   EXPECT_EQ(disk.finished, 1);
 
   // A late retry of the start or the last chunk doesn't open or write anything
   EXPECT_EQ(start("a", "k", 3), id);
-  EXPECT_EQ(registry.chunk("a", id, 0, "abc").error().received, 3);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abc").error().received, 3);
   registry.cancel("a", id);
   EXPECT_TRUE(disk.discarded.empty());
-  EXPECT_TRUE(registry.finish("a", id));
+  EXPECT_TRUE(registry.finish("a", id, "me"));
   EXPECT_EQ(disk.opened, 1);
 }
 
 TEST_F(FilesUploads, FailedFinishCanBeRepeated) {
   auto id = start("a", "k", 0);
   disk.finish_error = error_e::in_use;
-  EXPECT_EQ(registry.finish("a", id).error(), error_e::in_use);
+  EXPECT_EQ(registry.finish("a", id, "me").error(), error_e::in_use);
   disk.finish_error.reset();
-  EXPECT_TRUE(registry.finish("a", id));
+  EXPECT_TRUE(registry.finish("a", id, "me"));
 }
 
 TEST_F(FilesUploads, OtherClientsIdIsUnknown) {
   auto id = start("a", "k", 3);
-  expect_error(registry.chunk("b", id, 0, "abc"), error_e::not_found);
-  EXPECT_EQ(registry.finish("b", id).error(), error_e::not_found);
+  expect_error(registry.chunk("b", id, "me", 0, "abc"), error_e::not_found);
+  EXPECT_EQ(registry.finish("b", id, "me").error(), error_e::not_found);
   registry.cancel("b", id);
   EXPECT_TRUE(disk.discarded.empty());
-  EXPECT_EQ(registry.chunk("a", id, 0, "abc"), 3);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abc"), 3);
 }
 
 TEST_F(FilesUploads, TooMany) {
@@ -358,10 +362,10 @@ TEST_F(FilesUploads, TooMany) {
   for (int i = 0; i < 16; ++i) {
     ids.push_back(start("a", std::to_string(i), 0));
   }
-  EXPECT_EQ(registry.start("a", "one more", 0, factory()).error(), error_e::too_many);
+  EXPECT_EQ(registry.start("a", request("one more", 0), factory()).error(), error_e::too_many);
   EXPECT_EQ(start("a", "3", 0), ids[3]);  // repeating is still fine
   start("b", "k", 0);
-  EXPECT_TRUE(registry.finish("a", ids[0]));  // finished ones don't count
+  EXPECT_TRUE(registry.finish("a", ids[0], "me"));  // finished ones don't count
   start("a", "one more", 0);
 }
 
@@ -369,42 +373,42 @@ TEST_F(FilesUploads, IdleUploadsExpire) {
   auto id = start("a", "k", 10);
   now += 9min;
   registry.expire();
-  EXPECT_EQ(registry.chunk("a", id, 0, "abc"), 3);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abc"), 3);
   now += 9min;
   registry.expire();
   EXPECT_TRUE(disk.discarded.empty());
   now += 1min;
   registry.expire();
   EXPECT_EQ(disk.discarded, std::vector {files::end_e::expired});
-  expect_error(registry.chunk("a", id, 3, "abc"), error_e::not_found);
+  expect_error(registry.chunk("a", id, "me", 3, "abc"), error_e::not_found);
 }
 
 TEST_F(FilesUploads, FinishedAreRememberedForTenMinutes) {
   auto id = start("a", "k", 0);
-  ASSERT_TRUE(registry.finish("a", id));
+  ASSERT_TRUE(registry.finish("a", id, "me"));
   now += 9min;
   registry.expire();
-  EXPECT_TRUE(registry.finish("a", id));
+  EXPECT_TRUE(registry.finish("a", id, "me"));
   now += 1min;
   registry.expire();
-  EXPECT_EQ(registry.finish("a", id).error(), error_e::not_found);
+  EXPECT_EQ(registry.finish("a", id, "me").error(), error_e::not_found);
   EXPECT_TRUE(disk.discarded.empty());
 }
 
 TEST_F(FilesUploads, EmptyFile) {
   auto id = start("a", "k", 0);
-  EXPECT_TRUE(registry.finish("a", id));
+  EXPECT_TRUE(registry.finish("a", id, "me"));
   EXPECT_TRUE(disk.offsets.empty());
 }
 
 TEST_F(FilesUploads, FailedWriteDiscards) {
   auto id = start("a", "k", 6);
-  EXPECT_EQ(registry.chunk("a", id, 0, "abc"), 3);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abc"), 3);
   disk.write_error = error_e::disk_full;
-  expect_error(registry.chunk("a", id, 3, "def"), error_e::disk_full);
+  expect_error(registry.chunk("a", id, "me", 3, "def"), error_e::disk_full);
   EXPECT_EQ(disk.discarded, std::vector {files::end_e::failed});
-  expect_error(registry.chunk("a", id, 3, "def"), error_e::not_found);
-  EXPECT_EQ(registry.finish("a", id).error(), error_e::not_found);
+  expect_error(registry.chunk("a", id, "me", 3, "def"), error_e::not_found);
+  EXPECT_EQ(registry.finish("a", id, "me").error(), error_e::not_found);
 }
 
 TEST_F(FilesUploads, Cancel) {
@@ -412,14 +416,17 @@ TEST_F(FilesUploads, Cancel) {
   registry.cancel("a", "unknown");
   registry.cancel("a", id);
   registry.cancel("a", id);
+  EXPECT_EQ(registry.finish("a", id, "me").error(), error_e::not_found);
+  EXPECT_TRUE(registry.dispose_cancelled());
+  EXPECT_TRUE(registry.dispose_cancelled());
   EXPECT_EQ(disk.discarded, std::vector {files::end_e::cancelled});
-  expect_error(registry.chunk("a", id, 0, "abc"), error_e::not_found);
+  expect_error(registry.chunk("a", id, "me", 0, "abc"), error_e::not_found);
 }
 
 TEST_F(FilesUploads, DiscardAll) {
   start("a", "k", 6);
   start("b", "k", 6);
-  ASSERT_TRUE(registry.finish("a", start("a", "done", 0)));
+  ASSERT_TRUE(registry.finish("a", start("a", "done", 0), "me"));
   registry.discard_all();
   EXPECT_EQ(disk.discarded, (std::vector {files::end_e::stopped, files::end_e::stopped}));
 }
@@ -431,13 +438,13 @@ TEST_F(FilesUploads, OffsetsAbove4GiB) {
   std::string bytes(files::MAX_CHUNK, 'x');
   std::uint64_t sent = 0;
   while (sent < size) {
-    auto received = registry.chunk("a", id, sent, bytes);
+    auto received = registry.chunk("a", id, "me", sent, bytes);
     ASSERT_TRUE(received);
     sent += bytes.size();
     ASSERT_EQ(*received, sent);
   }
   EXPECT_EQ(disk.offsets.back(), 0x1'0000'0000 + files::MAX_CHUNK);
-  EXPECT_TRUE(registry.finish("a", id));
+  EXPECT_TRUE(registry.finish("a", id, "me"));
 }
 
 TEST_F(FilesUploads, SlowUploadDoesntBlockOthers) {
@@ -451,19 +458,111 @@ TEST_F(FilesUploads, SlowUploadDoesntBlockOthers) {
     }
   };
 
-  auto slow = registry.start("a", "slow", 1, [this](const std::string &) -> files::result_t<files::sink_ptr_t> {
+  auto slow = registry.start("a", request("slow", 1), [this](const std::string &) -> files::result_t<files::sink_ptr_t> {
     return std::make_unique<slow_sink_t>(disk);
   });
   ASSERT_TRUE(slow);
   std::thread writer([&]() {
-    EXPECT_EQ(registry.chunk("a", *slow, 0, "x"), 1);
+    EXPECT_EQ(registry.chunk("a", *slow, "me", 0, "x"), 1);
   });
   std::this_thread::sleep_for(50ms);
 
   auto begin = std::chrono::steady_clock::now();
   auto id = start("a", "k", 1);
-  EXPECT_EQ(registry.chunk("a", id, 0, "x"), 1);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "x"), 1);
   registry.expire();
   EXPECT_LT(std::chrono::steady_clock::now() - begin, 300ms);
   writer.join();
+}
+
+TEST(FilesRules, TempNames) {
+  auto hex = repeat("0a", 16);
+  EXPECT_TRUE(files::temp_name("~opossum-" + hex + ".part"));
+  for (auto name : {"~opossum-.part"s, "~opossum-notes.part"s, "~opossum-" + hex + "0.part", "~opossum-" + hex + ".part (1)", "~opossum-" + repeat("0G", 16) + ".part", hex}) {
+    EXPECT_FALSE(files::temp_name(name)) << name;
+  }
+}
+
+TEST_F(FilesUploads, SameKeyForAnotherFile) {
+  auto id = start("a", "k", 3);
+  auto other_dir = request("k", 3);
+  other_dir.dir = "C:\\other";
+  auto other_name = request("k", 3);
+  other_name.name = "b.txt";
+  for (auto &other : {other_dir, other_name, request("k", 4)}) {
+    EXPECT_EQ(registry.start("a", other, factory()).error(), error_e::bad_request);
+  }
+  EXPECT_EQ(disk.opened, 1);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abc"), 3);
+}
+
+TEST_F(FilesUploads, AnotherUserSignedIn) {
+  auto id = start("a", "k", 3);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "ab"), 2);
+  expect_error(registry.chunk("a", id, "other", 2, "c"), error_e::no_user);
+  EXPECT_EQ(disk.discarded, std::vector {files::end_e::user_changed});
+  expect_error(registry.chunk("a", id, "me", 2, "c"), error_e::not_found);
+
+  id = start("a", "k", 0);
+  EXPECT_EQ(registry.finish("a", id, "other").error(), error_e::no_user);
+  EXPECT_EQ(disk.discarded.size(), 2);
+  EXPECT_EQ(disk.finished, 0);
+
+  // A repeated key doesn't find the other user's upload
+  id = start("a", "k", 3);
+  auto theirs = request("k", 3);
+  theirs.owner = "other";
+  EXPECT_NE(registry.start("a", theirs, factory()).value(), id);
+  EXPECT_EQ(disk.discarded.size(), 3);
+}
+
+TEST_F(FilesUploads, OnlyBytesKeepAnUploadAlive) {
+  auto id = start("a", "k", 3);
+  EXPECT_EQ(registry.chunk("a", id, "me", 0, "abc"), 3);
+  disk.finish_error = error_e::in_use;
+  now += 9min;
+  EXPECT_EQ(start("a", "k", 3), id);
+  EXPECT_EQ(registry.chunk("a", id, "me", 3, ""), 3);
+  EXPECT_FALSE(registry.finish("a", id, "me"));
+  now += 1min;
+  registry.expire();
+  EXPECT_EQ(disk.discarded, std::vector {files::end_e::expired});
+}
+
+TEST_F(FilesUploads, CancelNeverWaits) {
+  class stuck_sink_t: public fake_sink_t {
+  public:
+    using fake_sink_t::fake_sink_t;
+
+    std::optional<error_e> write(std::uint64_t, std::string_view) override {
+      std::this_thread::sleep_for(500ms);
+      return std::nullopt;
+    }
+  };
+
+  auto id = registry.start("a", request("k", 2), [this](const std::string &) -> files::result_t<files::sink_ptr_t> {
+    return std::make_unique<stuck_sink_t>(disk);
+  });
+  ASSERT_TRUE(id);
+  std::thread writer([&]() {
+    EXPECT_TRUE(registry.chunk("a", *id, "me", 0, "x"));
+  });
+  std::this_thread::sleep_for(50ms);
+  auto begin = std::chrono::steady_clock::now();
+  registry.cancel("a", *id);
+  EXPECT_FALSE(registry.dispose_cancelled());
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, 200ms);
+  expect_error(registry.chunk("a", *id, "me", 1, "x"), error_e::not_found);
+  writer.join();
+  EXPECT_TRUE(registry.dispose_cancelled());
+  EXPECT_EQ(disk.discarded, std::vector {files::end_e::cancelled});
+}
+
+TEST_F(FilesUploads, CancelledOnesCountUntilTheirFileIsGone) {
+  for (std::size_t i = 0; i < files::MAX_UPLOADS; ++i) {
+    registry.cancel("a", start("a", std::to_string(i), 1));
+  }
+  EXPECT_EQ(registry.start("a", request("more", 1), factory()).error(), error_e::too_many);
+  EXPECT_TRUE(registry.dispose_cancelled());
+  EXPECT_NE(start("a", "more", 1), "");
 }

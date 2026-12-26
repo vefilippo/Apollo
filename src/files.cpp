@@ -269,6 +269,11 @@ namespace files {
     return decoded && valid_component(*decoded);
   }
 
+  bool temp_name(std::string_view name) {
+    return name.size() == TEMP_PREFIX.size() + 32 + TEMP_SUFFIX.size() && name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX) &&
+           name.substr(TEMP_PREFIX.size(), 32).find_first_not_of("0123456789abcdef") == name.npos;
+  }
+
   std::string numbered_name(std::string_view name, int n) {
     if (n == 0) {
       return std::string {name};
@@ -313,16 +318,16 @@ namespace files {
     // Set once, before the upload is shared
     std::string id;
     std::string client;
-    std::string key;
-    std::uint64_t size;
+    upload_request_t request;
 
     /// Written with the mutex held; atomic so open uploads can be counted without it.
     std::atomic<state_e> state = state_e::opening;
+    std::atomic<bool> cancelled = false;  ///< Set without the mutex
 
     std::mutex mutex;  ///< Guards everything below
     sink_ptr_t sink;
     std::uint64_t received = 0;
-    std::chrono::steady_clock::time_point last_used;
+    std::chrono::steady_clock::time_point last_used;  ///< Opened, last bytes received or finished
     finished_t result;
   };
 
@@ -357,26 +362,26 @@ namespace files {
     forget(upload.id);
   }
 
-  result_t<std::string> upload_registry_t::start(const std::string &client, const std::string &key, std::uint64_t size, const factory_t &factory) {
+  result_t<std::string> upload_registry_t::start(const std::string &client, const upload_request_t &request, const factory_t &factory) {
     using state_e = upload_t::state_e;
 
     while (true) {
       auto upload = std::make_shared<upload_t>();
       upload->id = new_id();
       upload->client = client;
-      upload->key = key;
-      upload->size = size;
+      upload->request = request;
       std::unique_lock upload_lock(upload->mutex);
 
       upload_ptr_t existing;
       {
         std::lock_guard lock(mutex);
-        std::size_t open = 0;
+        // Cancelled ones still have a file until they are disposed of
+        std::size_t open = std::ranges::count(cancelled, client, &upload_t::client);
         for (auto &[_, other] : uploads) {
           if (other->client != client) {
             continue;
           }
-          if (other->key == key) {
+          if (other->request.key == request.key) {
             existing = other;
             break;
           }
@@ -396,10 +401,16 @@ namespace files {
       if (existing) {
         // Waits while the first request is still opening it
         std::lock_guard existing_lock(existing->mutex);
-        if (existing->state == state_e::gone) {
+        if (existing->state == state_e::gone || existing->cancelled) {
           continue;
         }
-        existing->last_used = clock();
+        if (existing->request.owner != request.owner) {
+          end(*existing, end_e::user_changed);
+          continue;
+        }
+        if (existing->request.dir != request.dir || existing->request.name != request.name || existing->request.size != request.size) {
+          return std::unexpected(error_e::bad_request);
+        }
         return existing->id;
       }
 
@@ -420,7 +431,7 @@ namespace files {
     }
   }
 
-  std::expected<std::uint64_t, chunk_error_t> upload_registry_t::chunk(const std::string &client, const std::string &id, std::uint64_t offset, std::string_view bytes) {
+  std::expected<std::uint64_t, chunk_error_t> upload_registry_t::chunk(const std::string &client, const std::string &id, const std::string &owner, std::uint64_t offset, std::string_view bytes) {
     using state_e = upload_t::state_e;
 
     if (bytes.size() > MAX_CHUNK) {
@@ -432,13 +443,17 @@ namespace files {
     }
 
     std::lock_guard lock(upload->mutex);
-    if (upload->state == state_e::gone) {
+    if (upload->state == state_e::gone || upload->cancelled) {
       return std::unexpected(chunk_error_t {error_e::not_found, 0});
+    }
+    if (upload->request.owner != owner) {
+      end(*upload, end_e::user_changed);
+      return std::unexpected(chunk_error_t {error_e::no_user, 0});
     }
     if (offset != upload->received) {
       return std::unexpected(chunk_error_t {error_e::bad_offset, upload->received});
     }
-    if (bytes.size() > upload->size - upload->received) {
+    if (bytes.size() > upload->request.size - upload->received) {
       return std::unexpected(chunk_error_t {error_e::bad_request, 0});
     }
     if (upload->state == state_e::finished) {
@@ -451,12 +466,12 @@ namespace files {
         return std::unexpected(chunk_error_t {*error, 0});
       }
       upload->received += bytes.size();
+      upload->last_used = clock();
     }
-    upload->last_used = clock();
     return upload->received;
   }
 
-  result_t<finished_t> upload_registry_t::finish(const std::string &client, const std::string &id) {
+  result_t<finished_t> upload_registry_t::finish(const std::string &client, const std::string &id, const std::string &owner) {
     using state_e = upload_t::state_e;
 
     auto upload = find(client, id);
@@ -465,36 +480,62 @@ namespace files {
     }
 
     std::lock_guard lock(upload->mutex);
-    if (upload->state == state_e::gone) {
+    if (upload->state == state_e::gone || upload->cancelled) {
       return std::unexpected(error_e::not_found);
+    }
+    if (upload->request.owner != owner) {
+      end(*upload, end_e::user_changed);
+      return std::unexpected(error_e::no_user);
     }
     if (upload->state == state_e::finished) {
       return upload->result;
     }
-    if (upload->received != upload->size) {
+    if (upload->received != upload->request.size) {
       return std::unexpected(error_e::bad_request);
     }
 
     auto result = upload->sink->finish();
-    upload->last_used = clock();
     if (!result) {
       return result;  // still open: the client can try again or cancel
     }
     upload->result = *result;
     upload->sink.reset();
+    upload->last_used = clock();
     upload->state = state_e::finished;
     return result;
   }
 
   void upload_registry_t::cancel(const std::string &client, const std::string &id) {
-    auto upload = find(client, id);
-    if (!upload) {
+    std::lock_guard lock(mutex);
+    auto it = uploads.find(id);
+    if (it == uploads.end() || it->second->client != client || it->second->state != upload_t::state_e::open) {
       return;
     }
-    std::lock_guard lock(upload->mutex);
-    if (upload->state == upload_t::state_e::open) {
-      end(*upload, end_e::cancelled);
+    it->second->cancelled = true;
+    cancelled.push_back(std::move(it->second));
+    uploads.erase(it);
+  }
+
+  bool upload_registry_t::dispose_cancelled() {
+    std::vector<upload_ptr_t> all;
+    {
+      std::lock_guard lock(mutex);
+      all.swap(cancelled);
     }
+    std::erase_if(all, [this](const upload_ptr_t &upload) {
+      std::unique_lock lock(upload->mutex, std::try_to_lock);
+      if (!lock) {
+        return false;
+      }
+      if (upload->state == upload_t::state_e::open) {
+        end(*upload, end_e::cancelled);
+      }
+      return true;
+    });
+
+    std::lock_guard lock(mutex);
+    cancelled.insert(cancelled.end(), all.begin(), all.end());
+    return cancelled.empty();
   }
 
   void upload_registry_t::expire() {
@@ -523,16 +564,42 @@ namespace files {
     }
   }
 
-  void upload_registry_t::discard_all() {
-    std::unordered_map<std::string, upload_ptr_t> all;
+  bool upload_registry_t::discard_unused() {
+    auto none_cancelled = dispose_cancelled();
+
+    std::vector<upload_ptr_t> all;
     {
       std::lock_guard lock(mutex);
-      all.swap(uploads);
+      for (auto &[_, upload] : uploads) {
+        all.push_back(upload);
+      }
     }
-    for (auto &[_, upload] : all) {
+    bool none_left = none_cancelled;
+    for (auto &upload : all) {
+      std::unique_lock lock(upload->mutex, std::try_to_lock);
+      if (!lock) {
+        none_left = false;
+      } else if (upload->state == upload_t::state_e::open) {
+        end(*upload, end_e::stopped);
+      }
+    }
+    return none_left;
+  }
+
+  void upload_registry_t::discard_all() {
+    std::vector<upload_ptr_t> all;
+    {
+      std::lock_guard lock(mutex);
+      all.swap(cancelled);
+      for (auto &[_, upload] : uploads) {
+        all.push_back(upload);
+      }
+      uploads.clear();
+    }
+    for (auto &upload : all) {
       std::lock_guard lock(upload->mutex);
       if (upload->state == upload_t::state_e::open) {
-        end(*upload, end_e::stopped);
+        end(*upload, upload->cancelled ? end_e::cancelled : end_e::stopped);
       }
     }
   }

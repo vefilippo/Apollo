@@ -42,6 +42,7 @@
 #include "zwpad.h"
 
 #ifdef _WIN32
+  #include "platform/windows/files.h"
   #include "platform/windows/virtual_display.h"
 #endif
 
@@ -1694,6 +1695,20 @@ namespace nvhttp {
   }
 
   files::host_t files_host() {
+    // The web login's hash, the paired clients and the server's key are in these
+    platf::files::protect(
+      platf::appdata(),
+      {
+        config::nvhttp.file_state,
+        config::nvhttp.pkey,
+        config::nvhttp.cert,
+        config::sunshine.credentials_file,
+        config::sunshine.config_file,
+        config::sunshine.log_file,
+        config::stream.file_apps,
+      }
+    );
+
     return {
       []() {
         return config::sunshine.file_transfer;

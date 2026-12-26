@@ -43,6 +43,7 @@ namespace {
     std::uint64_t list_offset = 0;
     std::uint64_t list_limit = 0;
     std::string client = "client-uuid";
+    std::string user = "me";
   };
 
   class fake_sink_t: public files::sink_t {
@@ -92,6 +93,11 @@ namespace {
   public:
     explicit fake_files_t(world_t &world):
         world(world) {
+    }
+
+    std::string id() override {
+      std::lock_guard lock(world.mutex);
+      return world.user;
     }
 
     files::result_t<std::vector<files::place_t>> places() override {
@@ -199,7 +205,7 @@ namespace {
           }
           return std::make_unique<fake_files_t>(world);
         },
-      });
+      }, limits());
 
       server.config.address = "127.0.0.1";
       server.config.port = 0;
@@ -222,6 +228,23 @@ namespace {
       thread.join();
       service->stop();
       EXPECT_EQ(world.open_sinks, 0);
+    }
+
+    virtual files::limits_t limits() {
+      return {};
+    }
+
+    void be_client(const std::string &uuid) {
+      std::lock_guard lock(world.mutex);
+      world.client = uuid;
+    }
+
+    /// Cancelled uploads are removed in the background.
+    void expect_discarded(int count) {
+      for (int i = 0; i < 100 && world.discarded < count; ++i) {
+        std::this_thread::sleep_for(20ms);
+      }
+      EXPECT_EQ(world.discarded, count);
     }
 
     static reply_t receive(asio::ip::tcp::socket &socket) {
@@ -603,8 +626,7 @@ TEST_F(FilesHttp, PermissionRemovedHalfway) {
   expect_error(post("upload/finish", {{"id", id}}), error_e::no_permission);
   EXPECT_EQ(world.discarded, 0);
   EXPECT_EQ(post("upload/cancel", {{"id", id}}).status, 200);
-  EXPECT_EQ(world.discarded, 1);
-  EXPECT_EQ(world.open_sinks, 0);
+  expect_discarded(1);
 }
 
 TEST_F(FilesHttp, StreamEndsHalfway) {
@@ -620,7 +642,7 @@ TEST_F(FilesHttp, StreamEndsHalfway) {
   world.streaming = false;
   world.enabled = false;
   EXPECT_EQ(post("upload/cancel", {{"id", id}}).status, 200);
-  EXPECT_EQ(world.discarded, 1);
+  expect_discarded(1);
 }
 
 TEST_F(FilesHttp, SlowDiskDoesntBlockOthers) {
@@ -637,7 +659,7 @@ TEST_F(FilesHttp, SlowDiskDoesntBlockOthers) {
 
   // Even with every worker stuck, the rest of the server answers
   std::vector<asio::ip::tcp::socket> more;
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 7; ++i) {
     more.push_back(connect());
     send(more.back(), "POST", "/files/v1/read", READ.dump());
   }
@@ -682,12 +704,15 @@ TEST_F(FilesHttp, Log) {
   id = upload("2", "gone.txt");
   chunk(id, 0, "SECRET");
   post("upload/cancel", {{"id", id}});
+  expect_discarded(1);
   post("read", {{"path", dir + "\\good.txt"}, {"tag", "tag"}, {"offset", 0}, {"length", 100}});
   id = upload("3", "bad.txt");
   world.error = error_e::disk_full;
   chunk(id, 0, "SECRET");
   world.error.reset();
   world.perm = PERM::_default;
+  post("stat", {{"path", dir + "\\private.txt"}});
+  world.perm = PERM::_all;
   post("stat", {{"path", dir + "\\refused\n[fake] line.txt"}});
 
   for (auto &line : {
@@ -695,10 +720,12 @@ TEST_F(FilesHttp, Log) {
          "Files: [Living?room] upload cancelled: \"" + dir + "\\gone.txt\" (14 bytes)",
          "Files: [Living?room] download started: \"" + dir + "\\good.txt\" (14 bytes)",
          "Files: [Living?room] upload failed (disk_full): \"" + dir + "\\bad.txt\" (14 bytes)",
-         "Files: [Living?room] stat refused (no_permission): \"" + dir + "\\refused?[fake] line.txt\"",
+         "Files: [Living?room] stat refused (bad_path): \"" + dir + "\\refused?[fake] line.txt\"",
        }) {
     EXPECT_TRUE(log_checker::line_contains(LOG_FILE, line)) << line;
   }
+  EXPECT_TRUE(log_checker::line_contains(LOG_FILE, "Files: [Living?room] stat refused (no_permission)"));
+  EXPECT_FALSE(log_checker::line_contains(LOG_FILE, "private.txt"));
   EXPECT_FALSE(log_checker::line_contains(LOG_FILE, "SECRET"));
 }
 
@@ -709,3 +736,181 @@ TEST_F(FilesHttp, StopDiscardsOpenUploads) {
   EXPECT_EQ(world.discarded, 1);
   EXPECT_EQ(world.open_sinks, 0);
 }
+
+namespace {
+  int lines_with(const std::string &text) {
+    logging::log_flush();
+    std::ifstream in(LOG_FILE);
+    int count = 0;
+    for (std::string line; std::getline(in, line);) {
+      count += line.find(text) != line.npos;
+    }
+    return count;
+  }
+
+  std::string unique(const std::string &name) {
+    return std::format("{}-{}", name, std::chrono::steady_clock::now().time_since_epoch().count());
+  }
+}  // namespace
+
+TEST_F(FilesHttp, DownloadLogTellsTheTruth) {
+  auto name = unique("real");
+  auto path = "C:\\" + name;
+  world.files[path] = "0123456789";
+  json ask {{"path", path}, {"tag", "tag"}, {"offset", 1}, {"length", 2}, {"dir", "C:\\forged"}, {"name", "forged.txt"}};
+  EXPECT_EQ(post("read", ask).body, "12");
+  EXPECT_EQ(lines_with("download started: \"" + path + "\" (10 bytes)"), 1);  // not from the start, still logged
+  EXPECT_EQ(lines_with("forged"), 0);
+  ask["offset"] = 0;
+  post("read", ask);
+  ask["offset"] = 5;
+  post("read", ask);
+  EXPECT_EQ(lines_with(name), 1);
+  be_client("another");
+  post("read", ask);
+  EXPECT_EQ(lines_with(name), 2);
+}
+
+TEST_F(FilesHttp, SameKeyForAnotherFile) {
+  EXPECT_EQ(post("upload/start", START).status, 200);
+  auto other = START;
+  other["name"] = "b.txt";
+  expect_error(post("upload/start", other), error_e::bad_request);
+}
+
+TEST_F(FilesHttp, AnotherUserSignsIn) {
+  auto id = start(6);
+  EXPECT_EQ(chunk(id, 0, "abc").status, 200);
+  {
+    std::lock_guard lock(world.mutex);
+    world.user = "somebody else";
+  }
+  expect_error(chunk(id, 3, "def"), error_e::no_user);
+  expect_discarded(1);
+  expect_error(post("upload/finish", {{"id", id}}), error_e::not_found);
+}
+
+TEST_F(FilesHttp, RequestsPerClientAreLimited) {
+  world.files["C:\\a.txt"] = "x";
+  auto id = start(6);
+  world.read_delay_ms = 1000;
+  std::vector<asio::ip::tcp::socket> slow;
+  for (int i = 0; i < 8; ++i) {
+    slow.push_back(connect());
+    send(slow.back(), "POST", "/files/v1/read", READ.dump());
+  }
+  std::this_thread::sleep_for(100ms);
+
+  auto begin = std::chrono::steady_clock::now();
+  expect_error(post("stat", {{"path", "C:\\a.txt"}}), error_e::too_many);
+  // These work all the same
+  EXPECT_EQ(request("GET", "/files/v1/info").status, 200);
+  EXPECT_EQ(post("upload/cancel", {{"id", id}}).status, 200);
+  expect_discarded(1);
+  // And so does another client, though the first has more waiting than there are workers
+  be_client("another");
+  EXPECT_EQ(post("stat", {{"path", "C:\\a.txt"}}).status, 200);
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, 700ms);
+  be_client("client-uuid");
+
+  for (auto &socket : slow) {
+    EXPECT_EQ(receive(socket).body, "x");
+  }
+  EXPECT_EQ(post("stat", {{"path", "C:\\a.txt"}}).status, 200);
+}
+
+TEST_F(FilesHttp, UnsentAnswersCount) {
+  world.files["C:\\a.txt"] = std::string(files::MAX_CHUNK, 'x');
+  auto ask = READ;
+  ask["length"] = files::MAX_CHUNK;
+  std::vector<asio::ip::tcp::socket> lazy;
+  for (int i = 0; i < 8; ++i) {
+    lazy.push_back(connect());
+    lazy.back().set_option(asio::socket_base::receive_buffer_size(4096));
+    send(lazy.back(), "POST", "/files/v1/read", ask.dump());
+  }
+  std::this_thread::sleep_for(1s);  // all are answered by now, but nobody takes the answers
+  expect_error(post("stat", {{"path", "C:\\a.txt"}}), error_e::too_many);
+
+  lazy.clear();  // gone without reading
+  int status = 0;
+  for (int i = 0; i < 100 && status != 200; ++i) {
+    std::this_thread::sleep_for(20ms);
+    status = post("stat", {{"path", "C:\\a.txt"}}).status;
+  }
+  EXPECT_EQ(status, 200);
+}
+
+TEST_F(FilesHttp, OneAfterAnotherIsNeverTooMany) {
+  world.files["C:\\a.txt"] = "x";
+  auto socket = connect();
+  for (int i = 0; i < 200; ++i) {
+    send(socket, "POST", "/files/v1/read", READ.dump());
+    ASSERT_EQ(receive(socket).status, 200) << i;
+  }
+}
+
+namespace {
+  class FilesHttpQuick: public FilesHttp {
+  protected:
+    files::limits_t limits() override {
+      files::limits_t limits;
+      limits.housekeeping = 500ms;
+      limits.stop_grace = 100ms;
+      limits.stop_limit = 600ms;
+      return limits;
+    }
+  };
+}  // namespace
+
+TEST_F(FilesHttpQuick, RepeatedRefusalsAreCounted) {
+  auto name = unique("refused");
+  {
+    std::lock_guard lock(world.mutex);
+    world.client = name;
+  }
+  auto before = lines_with("upload refused (bad_path)");
+  auto more = lines_with("upload refused (bad_path) 19 more times");
+  auto ask = START;
+  ask["dir"] = "C:\\" + name + "\\..";
+  for (int i = 0; i < 20; ++i) {
+    post("upload/start", ask);
+  }
+  EXPECT_EQ(lines_with("upload refused (bad_path)"), before + 1);
+  std::this_thread::sleep_for(1200ms);
+  EXPECT_EQ(lines_with("upload refused (bad_path)"), before + 2);
+  EXPECT_EQ(lines_with("upload refused (bad_path) 19 more times"), more + 1);
+}
+
+TEST_F(FilesHttpQuick, StopDoesntWaitForAStuckDisk) {
+  world.files["C:\\a.txt"] = "x";
+  auto id = start(6);
+  world.read_delay_ms = 2500;
+  auto stuck = connect();
+  send(stuck, "POST", "/files/v1/read", READ.dump());
+  std::this_thread::sleep_for(100ms);
+  auto begin = std::chrono::steady_clock::now();
+  service->stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, 1500ms);
+  EXPECT_EQ(world.discarded, 1);  // the healthy upload is still cleaned up
+  std::this_thread::sleep_for(3s);  // the thread left behind uses this test's data
+}
+
+#ifdef _WIN32
+/// A disk call that never ends by itself, but can be cancelled.
+TEST_F(FilesHttpQuick, StopCancelsDiskCalls) {
+  auto pipe = CreateNamedPipeW(L"\\\\.\\pipe\\opossum-files-test", PIPE_ACCESS_INBOUND, 0, 1, 0, 0, 0, nullptr);
+  ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
+  std::atomic<DWORD> code = 0;
+  service->post("client", [&]() {
+    ConnectNamedPipe(pipe, nullptr);
+    code = GetLastError();
+    return files::answer_t {};
+  }, [](const files::answer_t &) {
+  });
+  std::this_thread::sleep_for(100ms);
+  service->stop();
+  EXPECT_EQ(code, (DWORD) ERROR_OPERATION_ABORTED);
+  CloseHandle(pipe);
+}
+#endif

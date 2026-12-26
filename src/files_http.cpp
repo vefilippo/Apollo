@@ -3,9 +3,16 @@
  * @brief Definitions for the /files/v1/ requests.
  */
 // standard includes
+#include <algorithm>
 #include <charconv>
+#include <condition_variable>
+#include <deque>
+#include <format>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <sstream>
+#include <tuple>
 
 // lib includes
 #include <boost/property_tree/ptree.hpp>
@@ -23,9 +30,24 @@
 using namespace std::literals;
 
 namespace files {
-  namespace {
-    using json = nlohmann::json;
+  using json = nlohmann::json;
 
+  answer_t fail(error_e error) {
+    return {status(error), json {{"error", kind(error)}}.dump()};
+  }
+
+  /// Same answer as for a connection whose certificate isn't known.
+  answer_t not_paired(const std::string &path) {
+    boost::property_tree::ptree tree;
+    tree.put("root.<xmlattr>.status_code", 401);
+    tree.put("root.<xmlattr>.query", path);
+    tree.put("root.<xmlattr>.status_message", "The client is not authorized. Certificate verification failed.");
+    std::ostringstream data;
+    boost::property_tree::write_xml(data, tree);
+    return {200, data.str(), "application/xml", true};
+  }
+
+  namespace {
     /// Far more than the longest path needs, even with every character escaped.
     constexpr std::size_t MAX_JSON = 512 * 1024;
     constexpr std::size_t MAX_KEY = 256;
@@ -92,19 +114,29 @@ namespace files {
       return {200, body.dump(-1, ' ', false, json::error_handler_t::replace)};
     }
 
-    answer_t fail(error_e error) {
-      return {status(error), json {{"error", kind(error)}}.dump()};
-    }
+    /// The file or folder a request is about, from the same values that the request uses.
+    std::string path_for_log(route_e route, const json &body) {
+      auto value = [&](const char *key) -> std::string {
+        if (!body.is_object()) {
+          return {};
+        }
+        auto it = body.find(key);
+        return it != body.end() && it->is_string() ? it->get<std::string>() : std::string {};
+      };
 
-    /// Same answer as for a connection whose certificate isn't known.
-    answer_t not_paired(const std::string &path) {
-      boost::property_tree::ptree tree;
-      tree.put("root.<xmlattr>.status_code", 401);
-      tree.put("root.<xmlattr>.query", path);
-      tree.put("root.<xmlattr>.status_message", "The client is not authorized. Certificate verification failed.");
-      std::ostringstream data;
-      boost::property_tree::write_xml(data, tree);
-      return {200, data.str(), "application/xml", true};
+      switch (route) {
+        case route_e::list:
+        case route_e::stat:
+        case route_e::read:
+          return value("path");
+        case route_e::upload_start:
+          {
+            auto dir = value("dir");
+            return dir + (dir.ends_with('\\') ? "" : "\\") + value("name");
+          }
+        default:
+          return {};
+      }
     }
 
     /// Thrown for a missing or malformed value in a request.
@@ -170,6 +202,9 @@ namespace files {
           case end_e::stopped:
             log("stopped");
             break;
+          case end_e::user_changed:
+            log("stopped (another user signed in)");
+            break;
           case end_e::failed:
             log(std::format("failed ({})", kind(write_error.value_or(error_e::failed))));
             break;
@@ -189,80 +224,398 @@ namespace files {
     };
   }  // namespace
 
-  service_t::service_t(host_t host, std::size_t threads):
-      host(std::move(host)) {
-    for (std::size_t i = 0; i < threads; ++i) {
-      workers.emplace_back(&service_t::work, this);
+  struct service_t::core_t {
+    struct job_t {
+      std::string client;
+      std::function<answer_t()> work;
+      std::mutex mutex;  ///< Guards reply
+      std::function<void(answer_t)> reply;
+    };
+
+    using job_ptr_t = std::shared_ptr<job_t>;
+
+    struct load_t {
+      std::size_t requests = 0;
+      std::size_t workers = 0;
+    };
+
+    struct refusal_t {
+      std::string text;
+      std::chrono::steady_clock::time_point logged;
+      std::uint64_t more = 0;
+    };
+
+    core_t(host_t host, limits_t limits):
+        host(std::move(host)),
+        limits(limits) {
     }
-    cleaner = std::thread {[this]() {
-      std::unique_lock lock(mutex);
-      while (!wake.wait_for(lock, 1min, [this]() {
-        return stopping;
-      })) {
-        lock.unlock();
-        uploads.expire();
-        lock.lock();
-      }
-    }};
+
+    answer_t answer(route_e route, const request_t &request);
+    answer_t handle(route_e route, const request_t &request, const client_t &client);
+    void work();
+    void clean();
+    void run(void (core_t::*loop)());
+    void release(const std::string &client, std::size_t load_t::*what);
+    void log_refusal(const client_t &client, route_e route, error_e error, const std::string &path);
+    void log_repeated_refusals();
+    bool first_read(const std::string &client, const std::string &path, const std::string &tag);
+
+    const host_t host;
+    const limits_t limits;
+    upload_registry_t uploads;
+
+    std::mutex mutex;  ///< Guards everything up to the next one. Never held while a job or reply is destroyed.
+    std::condition_variable wake;
+    std::deque<job_ptr_t> waiting;
+    std::vector<job_ptr_t> running;
+    std::map<std::string, load_t> load;  ///< By client; only those with any
+    std::size_t requests = 0;
+    std::size_t working = 0;  ///< Worker threads that haven't ended
+    std::size_t alive = 0;  ///< The same with the housekeeping thread
+    bool stopping = false;
+    bool abandoned = false;  ///< stop() has given up waiting
+    bool cancelled = false;  ///< Cancelled uploads wait to be removed
+#ifdef _WIN32
+    std::vector<HANDLE> handles;  ///< The threads, to cancel their disk calls
+#endif
+
+    std::mutex log_mutex;  ///< Guards what follows
+    std::map<std::tuple<std::string, std::string_view, error_e>, refusal_t> refusals;
+    std::map<crypto::sha256_t, std::chrono::steady_clock::time_point> downloads;  ///< Last read of each
+  };
+
+  service_t::service_t(host_t host, limits_t limits):
+      core(std::make_shared<core_t>(std::move(host), limits)) {
+    core->working = limits.workers;
+    core->alive = limits.workers + 1;
+    for (std::size_t i = 0; i < limits.workers; ++i) {
+      threads.emplace_back([core = core]() {
+        core->run(&core_t::work);
+      });
+    }
+    threads.emplace_back([core = core]() {
+      core->run(&core_t::clean);
+    });
   }
 
   service_t::~service_t() {
     stop();
   }
 
-  void service_t::post(std::function<void()> job) {
+  std::optional<client_t> service_t::identify(const std::shared_ptr<void> &identity) const {
+    auto client = core->host.client(identity);
+    if (client) {
+      client->name = printable(client->name);
+    }
+    return client;
+  }
+
+  std::shared_ptr<void> service_t::admit(const client_t &client, route_e route) {
     {
-      std::lock_guard lock(mutex);
-      if (stopping) {
+      std::lock_guard lock(core->mutex);
+      auto &load = core->load[client.uuid];
+      if (load.requests < core->limits.requests_per_client && core->requests < core->limits.requests) {
+        ++load.requests;
+        ++core->requests;
+        return {core.get(), [core = core, uuid = client.uuid](void *) {
+                  core->release(uuid, &core_t::load_t::requests);
+                }};
+      }
+      if (load.requests == 0) {
+        core->load.erase(client.uuid);
+      }
+    }
+    core->log_refusal(client, route, error_e::too_many, "");
+    return {};
+  }
+
+  void service_t::core_t::release(const std::string &client, std::size_t load_t::*what) {
+    std::lock_guard lock(mutex);
+    auto it = load.find(client);
+    --(it->second.*what);
+    if (what == &load_t::requests) {
+      --requests;
+    }
+    if (it->second.requests == 0 && it->second.workers == 0) {
+      load.erase(it);
+    }
+  }
+
+  void service_t::post(const std::string &client, std::function<answer_t()> work, std::function<void(answer_t)> reply) {
+    auto job = std::make_shared<core_t::job_t>();
+    job->client = client;
+    job->work = std::move(work);
+    job->reply = std::move(reply);
+    {
+      std::lock_guard lock(core->mutex);
+      if (core->stopping) {
         return;
       }
-      jobs.push_back(std::move(job));
+      core->waiting.push_back(std::move(job));
     }
-    // The cleaner waits on the same condition
+    core->wake.notify_all();
+  }
+
+  void service_t::core_t::run(void (core_t::*loop)()) {
+#ifdef _WIN32
+    if (auto handle = OpenThread(THREAD_TERMINATE, FALSE, GetCurrentThreadId())) {
+      std::lock_guard lock(mutex);
+      handles.push_back(handle);
+    }
+#endif
+    (this->*loop)();
+
+    std::lock_guard lock(mutex);
+    --alive;
     wake.notify_all();
   }
 
-  void service_t::work() {
+  void service_t::core_t::work() {
+    std::unique_lock lock(mutex);
     while (true) {
-      std::function<void()> job;
-      {
-        std::unique_lock lock(mutex);
-        wake.wait(lock, [this]() {
-          return stopping || !jobs.empty();
-        });
+      job_ptr_t job;
+      wake.wait(lock, [&]() {
         if (stopping) {
-          return;
+          return true;
         }
-        job = std::move(jobs.front());
-        jobs.pop_front();
+        auto next = std::ranges::find_if(waiting, [this](const job_ptr_t &job) {
+          return load[job->client].workers < limits.workers_per_client;
+        });
+        if (next == waiting.end()) {
+          return false;
+        }
+        job = std::move(*next);
+        waiting.erase(next);
+        return true;
+      });
+      if (!job) {
+        break;  // stopping
       }
+      ++load[job->client].workers;
+      running.push_back(job);
+      lock.unlock();
+
+      answer_t answer;
       try {
-        job();
+        answer = job->work();
       } catch (const std::exception &e) {
         BOOST_LOG(warning) << "Files: request failed: "sv << e.what();
+        answer = fail(error_e::failed);
       }
+      job->work = nullptr;
+      // Free for the client's next request before it can know of this answer
+      release(job->client, &load_t::workers);
+      {
+        std::lock_guard reply_lock(job->mutex);
+        if (job->reply) {
+          try {
+            job->reply(std::move(answer));
+          } catch (const std::exception &e) {
+            BOOST_LOG(warning) << "Files: couldn't answer: "sv << e.what();
+          }
+          job->reply = nullptr;
+        }
+      }
+
+      lock.lock();
+      std::erase(running, job);
+      wake.notify_all();
+    }
+    --working;
+    wake.notify_all();
+  }
+
+  void service_t::core_t::clean() {
+    auto next = std::chrono::steady_clock::now() + limits.housekeeping;
+
+    std::unique_lock lock(mutex);
+    while (true) {
+      wake.wait_until(lock, next, [this]() {
+        return stopping || cancelled;
+      });
+      if (stopping) {
+        break;
+      }
+      cancelled = false;
+      lock.unlock();
+
+      auto none_left = uploads.dispose_cancelled();
+      auto now = std::chrono::steady_clock::now();
+      if (now >= next) {
+        uploads.expire();
+        log_repeated_refusals();
+        next = now + limits.housekeeping;
+      }
+
+      lock.lock();
+      if (!none_left) {
+        // One is still being written to: look again soon
+        wake.wait_for(lock, 200ms, [this]() {
+          return stopping;
+        });
+        cancelled = true;
+      }
+    }
+
+    while (!abandoned) {
+      auto last = working == 0;
+      lock.unlock();
+      auto none_left = uploads.discard_unused();
+      lock.lock();
+      if (last && none_left) {
+        break;
+      }
+      wake.wait_for(lock, 50ms);
     }
   }
 
   void service_t::stop() {
-    {
-      std::lock_guard lock(mutex);
-      stopping = true;
+    if (threads.empty()) {
+      return;
     }
-    wake.notify_all();
-    for (auto &worker : workers) {
-      if (worker.joinable()) {
-        worker.join();
+
+    std::deque<core_t::job_ptr_t> dropped;
+    std::unique_lock lock(core->mutex);
+    core->stopping = true;
+    dropped.swap(core->waiting);
+    lock.unlock();
+    core->wake.notify_all();
+    dropped.clear();
+
+    lock.lock();
+    auto ended = [this]() {
+      return core->alive == 0;
+    };
+    auto limit = std::chrono::steady_clock::now() + core->limits.stop_limit;
+    core->wake.wait_for(lock, std::min(core->limits.stop_grace, core->limits.stop_limit), ended);
+    while (!ended() && std::chrono::steady_clock::now() < limit) {
+#ifdef _WIN32
+      for (auto handle : core->handles) {
+        CancelSynchronousIo(handle);
+      }
+#endif
+      core->wake.wait_for(lock, 100ms, ended);
+    }
+
+    bool all_ended = ended();
+    core->abandoned = true;
+    auto stuck = core->running;
+#ifdef _WIN32
+    for (auto handle : core->handles) {
+      CloseHandle(handle);
+    }
+    core->handles.clear();
+#endif
+    lock.unlock();
+
+    if (!all_ended) {
+      BOOST_LOG(warning) << "Files: the disk doesn't answer, not waiting for "sv << stuck.size() << " request(s)"sv;
+      // The thread stays behind with only its own data. The response belongs to the web server, so it goes now.
+      for (auto &job : stuck) {
+        std::lock_guard reply_lock(job->mutex);
+        job->reply = nullptr;
       }
     }
-    if (cleaner.joinable()) {
-      cleaner.join();
+    for (auto &thread : threads) {
+      if (all_ended) {
+        thread.join();
+      } else {
+        thread.detach();
+      }
     }
-    jobs.clear();
-    uploads.discard_all();
+    threads.clear();
+    core->log_repeated_refusals();
+  }
+
+  void service_t::core_t::log_refusal(const client_t &client, route_e route, error_e error, const std::string &path) {
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(log_mutex);
+    auto [it, added] = refusals.try_emplace({client.uuid, action_name(route), error});
+    auto &refusal = it->second;
+    if (!added && now - refusal.logged < limits.housekeeping) {
+      ++refusal.more;
+      return;
+    }
+    if (refusal.more > 0) {
+      BOOST_LOG(info) << refusal.text << ' ' << refusal.more << " more times"sv;
+    }
+    refusal = {std::format("Files: [{}] {} refused ({})", client.name, action_name(route), kind(error)), now};
+
+    // Without the rights to use files at all, what was asked for doesn't matter
+    bool with_path = !path.empty() && error != error_e::disabled && error != error_e::no_permission;
+    BOOST_LOG(info) << refusal.text << (with_path ? ": \"" + printable(path) + '"' : ""s);
+  }
+
+  void service_t::core_t::log_repeated_refusals() {
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(log_mutex);
+    std::erase_if(refusals, [&](auto &item) {
+      auto &refusal = item.second;
+      if (refusal.more > 0) {
+        BOOST_LOG(info) << refusal.text << ' ' << refusal.more << " more times"sv;
+        refusal.more = 0;
+        refusal.logged = now;
+        return false;
+      }
+      return now - refusal.logged >= limits.housekeeping;
+    });
+  }
+
+  bool service_t::core_t::first_read(const std::string &client, const std::string &path, const std::string &tag) {
+    constexpr auto REMEMBERED = 10min;
+    constexpr std::size_t MOST = 1024;
+
+    auto key = crypto::hash(client + '\0' + path + '\0' + tag);
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(log_mutex);
+    auto it = downloads.find(key);
+    if (it != downloads.end() && now - it->second < REMEMBERED) {
+      it->second = now;
+      return false;
+    }
+    if (it == downloads.end() && downloads.size() >= MOST) {
+      std::erase_if(downloads, [&](auto &item) {
+        return now - item.second >= REMEMBERED;
+      });
+      if (downloads.size() >= MOST) {
+        // Forgetting one too early only means that it is logged again
+        downloads.erase(std::ranges::min_element(downloads, {}, [](auto &item) {
+          return item.second;
+        }));
+      }
+    }
+    downloads[key] = now;
+    return true;
+  }
+
+  void hold_until_sent(std::ostream &response, std::shared_ptr<void> held) {
+    static const int index = std::ios_base::xalloc();
+    using held_t = std::shared_ptr<void>;
+
+    response.pword(index) = new held_t(std::move(held));
+    // The server keeps the response until it is sent, and gives no other sign when it is dropped
+    response.register_callback(
+      [](std::ios_base::event event, std::ios_base &stream, int index) {
+        if (event == std::ios_base::erase_event) {
+          delete static_cast<held_t *>(stream.pword(index));
+          stream.pword(index) = nullptr;
+        }
+      },
+      index
+    );
   }
 
   answer_t service_t::answer(route_e route, const request_t &request) {
+    return core->answer(route, request);
+  }
+
+  std::function<answer_t(route_e, const request_t &)> service_t::answerer() const {
+    return [core = core](route_e route, const request_t &request) {
+      return core->answer(route, request);
+    };
+  }
+
+  answer_t service_t::core_t::answer(route_e route, const request_t &request) {
     try {
       auto client = host.client(request.identity);
       if (!client) {
@@ -278,7 +631,7 @@ namespace files {
     }
   }
 
-  answer_t service_t::handle(route_e route, const request_t &request, const client_t &client) {
+  answer_t service_t::core_t::handle(route_e route, const request_t &request, const client_t &client) {
     if (route == route_e::info) {
       using crypto::PERM;
       bool view = !!(client.perm & PERM::_allow_view);
@@ -293,23 +646,13 @@ namespace files {
     }
 
     json body;
-    std::string path;  // for the log
     if (route != route_e::upload_chunk && request.body.size() <= MAX_JSON) {
       body = json::parse(request.body, nullptr, false);
-      if (body.is_object()) {
-        for (auto key : {"path", "dir"}) {
-          if (auto it = body.find(key); it != body.end() && it->is_string()) {
-            path = printable(it->get_ref<const std::string &>());
-          }
-        }
-        if (auto it = body.find("name"); it != body.end() && it->is_string()) {
-          path += '\\' + printable(it->get_ref<const std::string &>());
-        }
-      }
     }
+    auto path = path_for_log(route, body);
 
     auto refuse = [&](error_e error) {
-      BOOST_LOG(info) << "Files: ["sv << client.name << "] "sv << action_name(route) << " refused ("sv << kind(error) << ")"sv << (path.empty() ? ""s : ": \"" + path + '"');
+      log_refusal(client, route, error, path);
       return fail(error);
     };
 
@@ -360,7 +703,7 @@ namespace files {
           if (!listing) {
             return refuse(listing.error());
           }
-          BOOST_LOG(debug) << "Files: ["sv << client.name << "] list: \""sv << path << '"';
+          BOOST_LOG(debug) << "Files: ["sv << client.name << "] list: \""sv << printable(path) << '"';
           auto entries = json::array();
           for (auto &entry : listing->entries) {
             entries.push_back({{"name", entry.name}, {"dir", entry.dir}, {"size", entry.size}, {"modified", entry.modified}, {"hidden", entry.hidden}});
@@ -396,8 +739,8 @@ namespace files {
           if (!piece) {
             return refuse(piece.error());
           }
-          if (offset == 0) {
-            BOOST_LOG(info) << "Files: ["sv << client.name << "] download started: \""sv << path << "\" ("sv << piece->file_size << " bytes)"sv;
+          if (first_read(client.uuid, file, tag)) {
+            BOOST_LOG(info) << "Files: ["sv << client.name << "] download started: \""sv << printable(file) << "\" ("sv << piece->file_size << " bytes)"sv;
           }
           return {200, std::move(piece->bytes), "application/octet-stream"};
         }
@@ -414,12 +757,12 @@ namespace files {
           if (!valid_path(dir) || !valid_name(name)) {
             return refuse(error_e::bad_path);
           }
-          auto id = uploads.start(client.uuid, key, size, [&](const std::string &id) -> result_t<sink_ptr_t> {
+          auto id = uploads.start(client.uuid, {key, dir, name, size, user->id()}, [&](const std::string &id) -> result_t<sink_ptr_t> {
             auto sink = user->open_upload(dir, name, size, id);
             if (!sink) {
               return sink;
             }
-            return std::make_unique<logged_sink_t>(std::move(*sink), client.name, path, size);
+            return std::make_unique<logged_sink_t>(std::move(*sink), client.name, printable(path), size);
           });
           if (!id) {
             return refuse(id.error());
@@ -442,7 +785,7 @@ namespace files {
             return fail(error_e::bad_request);
           }
 
-          auto received = uploads.chunk(client.uuid, id->second, offset, request.body);
+          auto received = uploads.chunk(client.uuid, id->second, user->id(), offset, request.body);
           if (!received) {
             if (received.error().error == error_e::bad_offset) {
               return {status(error_e::bad_offset), json {{"error", kind(error_e::bad_offset)}, {"received", received.error().received}}.dump()};
@@ -454,7 +797,7 @@ namespace files {
 
       case route_e::upload_finish:
         {
-          auto result = uploads.finish(client.uuid, text(body, "id"));
+          auto result = uploads.finish(client.uuid, text(body, "id"), user->id());
           if (!result) {
             return fail(result.error());
           }
@@ -463,6 +806,12 @@ namespace files {
 
       case route_e::upload_cancel:
         uploads.cancel(client.uuid, text(body, "id"));
+        {
+          // The file is removed by the housekeeping thread, so this answers even if the disk doesn't
+          std::lock_guard lock(mutex);
+          cancelled = true;
+        }
+        wake.notify_all();
         return ok(json::object());
     }
     return fail(error_e::failed);
@@ -472,8 +821,13 @@ namespace files {
   namespace {
     class console_user_files_t: public user_files_t {
     public:
-      explicit console_user_files_t(platf::files::user_token_t token):
-          token(std::move(token)) {
+      console_user_files_t(platf::files::user_token_t token, std::string user):
+          token(std::move(token)),
+          user(std::move(user)) {
+      }
+
+      std::string id() override {
+        return user;
       }
 
       result_t<std::vector<place_t>> places() override {
@@ -498,6 +852,7 @@ namespace files {
 
     private:
       platf::files::user_token_t token;
+      std::string user;
     };
   }  // namespace
 
@@ -506,7 +861,11 @@ namespace files {
     if (!token) {
       return std::unexpected(token.error());
     }
-    return std::make_unique<console_user_files_t>(std::move(*token));
+    auto user = platf::files::user_id(*token);
+    if (user.empty()) {
+      return std::unexpected(error_e::access_denied);
+    }
+    return std::make_unique<console_user_files_t>(std::move(*token), std::move(user));
   }
 #endif
 }  // namespace files

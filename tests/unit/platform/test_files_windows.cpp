@@ -111,6 +111,7 @@ namespace {
 
     void TearDown() override {
       EXPECT_FALSE(impersonating());
+      wf::protect({}, {});
       // remove_all() follows junctions and would delete what they point to, so the links go first,
       // as links. If one can't be removed, leave everything where it is.
       for (auto link = links.rbegin(); link != links.rend(); ++link) {
@@ -427,6 +428,7 @@ TEST_F(FilesWindows, UploadErrors) {
   expect_error(upload("a.txt", 0x7FFF'FFFF'FFFF'FFFF), error_e::disk_full);
   expect_error(upload("..\\a.txt", 1), error_e::bad_path);
   expect_error(upload("a.txt:s", 1), error_e::bad_path);
+  expect_error(upload("~opossum-" + std::string(32, 'a') + ".part", 1), error_e::bad_path);
   write("file", "x");
   expect_error(wf::open_upload(token, path("file"), "a.txt", 1, std::string(32, 'a')), error_e::not_found);
   EXPECT_EQ(names(), std::vector {"file"s});
@@ -446,13 +448,13 @@ TEST_F(FilesWindows, StaleLeftoversRemoved) {
   auto other = "~opossum-notes.part"s;
   make(old, 25, true);
   make(fresh, 23, true);
-  make(visible, 25, false);
+  make(visible, 25, false);  // as left by a crash just before the renaming
   make(other, 25, true);
 
   auto sink = upload("a.txt", 0);
   ASSERT_TRUE(sink);
   sink->reset();
-  EXPECT_EQ(names(), (std::vector {fresh, visible, other}));
+  EXPECT_EQ(names(), (std::vector {fresh, other}));
 }
 
 TEST_F(FilesWindows, JunctionToNetworkRefused) {
@@ -601,6 +603,118 @@ TEST(FilesWindowsToken, WhichTokensMustBeReduced) {
   EXPECT_TRUE(wf::must_reduce({false, TokenElevationTypeFull, false, medium, false}));
   EXPECT_TRUE(wf::must_reduce({false, TokenElevationTypeDefault, true, medium, false}));
   EXPECT_TRUE(wf::must_reduce({false, TokenElevationTypeDefault, false, high, false}));
+}
+
+/// As above, but a chain of any length is refused before Windows is asked to follow it.
+TEST_F(FilesWindows, LinkChains) {
+  fs::create_directory(wide("real"));
+  write("real\\a.txt", "abc");
+  fs::create_directory(wide("folder"));
+  ASSERT_TRUE(link("folder\\c", L"\\??\\" + wide("real").wstring()));
+  ASSERT_TRUE(link("b", L"\\??\\" + wide("folder\\c").wstring()));
+  ASSERT_TRUE(link("a", L"\\??\\" + wide("b").wstring() + L"\\"));
+  auto stat = wf::stat(token, path("a\\a.txt"));
+  ASSERT_TRUE(stat);
+  EXPECT_EQ(stat->size, 3);
+
+  // Through a folder behind the link, to a server that doesn't exist: asking it would take seconds
+  ASSERT_TRUE(link("real\\net", L"\\??\\UNC\\opossum-no-such-server.invalid\\share"));
+  auto begin = std::chrono::steady_clock::now();
+  expect_error(wf::stat(token, path("a\\net\\a.txt")), error_e::bad_path);
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, 1s);
+
+  ASSERT_TRUE(link("round1", L"\\??\\" + wide("round2").wstring()));
+  ASSERT_TRUE(link("round2", L"\\??\\" + wide("round1").wstring()));
+  expect_error(wf::list(token, path("round1"), 0, 1), error_e::bad_path);
+}
+
+TEST_F(FilesWindows, SubstitutedDrives) {
+  wchar_t letter = 0;
+  for (wchar_t c = L'Z'; c > L'D' && !letter; --c) {
+    if (!(GetLogicalDrives() & (1 << (c - L'A')))) {
+      letter = c;
+    }
+  }
+  ASSERT_TRUE(letter);
+  const wchar_t drive[] {letter, L':', 0};
+  auto as_path = std::string {(char) letter} + ":\\a.txt";
+  auto substitute = [&](const std::wstring &target, auto check) {
+    ASSERT_TRUE(DefineDosDeviceW(DDD_RAW_TARGET_PATH, drive, target.c_str()));
+    check();
+    EXPECT_TRUE(DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, drive, target.c_str()));
+  };
+
+  write("a.txt", "abc");
+  substitute(L"\\??\\" + root.wstring(), [&]() {
+    EXPECT_TRUE(wf::stat(token, as_path));
+  });
+  substitute(L"\\??\\UNC\\" + through_network("real"), [&]() {
+    expect_error(wf::stat(token, as_path), error_e::bad_path);
+  });
+  expect_error(wf::stat(token, as_path), error_e::not_found);
+}
+
+TEST_F(FilesWindows, UnreadableNamesAreLeftOut) {
+  write("a.txt", "");
+  write("b.txt", "");
+  std::wstring broken = L"aa";
+  broken += (wchar_t) 0xD83E;  // half of an emoji
+  auto handle = CreateFileW((root / broken).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+  auto listing = wf::list(token, path(), 1, 10);
+  CloseHandle(handle);
+  ASSERT_TRUE(listing);
+  EXPECT_EQ(listing->total, 2);
+  ASSERT_EQ(listing->entries.size(), 1);
+  EXPECT_EQ(listing->entries[0].name, "b.txt");
+}
+
+TEST_F(FilesWindows, UserId) {
+  EXPECT_TRUE(wf::user_id(token).starts_with("S-1-5-21-"));
+  EXPECT_EQ(wf::user_id({}), "");
+}
+
+TEST_F(FilesWindows, OwnConfigurationIsRefused) {
+  fs::create_directories(wide("Long Config Folder\\inner"));
+  write("Long Config Folder\\inner\\x.txt", "secret");
+  fs::create_directory(wide("Long Config Folder 2"));  // same beginning, not protected
+  write("Long Config Folder 2\\x.txt", "fine");
+  write("state file.json", "secret");
+  write("other.json", "fine");
+  ASSERT_TRUE(CreateHardLinkW(wide("hard.json").c_str(), wide("state file.json").c_str(), nullptr));
+  ASSERT_TRUE(link("way", L"\\??\\" + wide("Long Config Folder").wstring()));
+  auto before = wf::stat(token, path("state file.json"));
+  ASSERT_TRUE(before);
+
+  wf::protect(wide("Long Config Folder"), {wide("state file.json"), wide("not there yet.json"), "Z:\\nowhere\\a", "\\\\server\\share\\a"});
+
+  auto short_path = [&](const std::string &name) {
+    wchar_t buffer[1024] {};
+    GetShortPathNameW(wide(name).c_str(), buffer, 1024);
+    return platf::to_utf8(buffer);
+  };
+  for (auto &folder : {path("Long Config Folder"), path("LONG config FOLDER"), path("Long Config Folder\\inner"), path("way"), path("way\\inner"), short_path("Long Config Folder")}) {
+    SCOPED_TRACE(folder);
+    expect_error(wf::list(token, folder, 0, 10), error_e::access_denied);
+    expect_error(wf::open_upload(token, folder, "new.txt", 1, std::string(32, 'a')), error_e::access_denied);
+  }
+  for (auto &file : {path("Long Config Folder\\inner\\x.txt"), path("way\\inner\\x.txt"), path("state file.json"), path("STATE FILE.JSON"), path("hard.json"), short_path("state file.json")}) {
+    SCOPED_TRACE(file);
+    expect_error(wf::stat(token, file), error_e::access_denied);
+    expect_error(wf::read(token, file, before->tag, 0, 10), error_e::access_denied);
+  }
+  expect_error(upload("state file.json", 1), error_e::access_denied);
+  expect_error(upload("Not There Yet.json", 1), error_e::access_denied);
+
+  EXPECT_TRUE(wf::stat(token, path("other.json")));
+  EXPECT_TRUE(wf::stat(token, path("Long Config Folder 2\\x.txt")));
+  EXPECT_TRUE(wf::list(token, path(), 0, 10));
+
+  // Protected while an upload is running
+  auto sink = upload("late.json", 0);
+  ASSERT_TRUE(sink);
+  wf::protect({}, {wide("late.json")});
+  expect_error((*sink)->finish(), error_e::access_denied);
 }
 
 TEST(FilesWindowsToken, NoTokenNoAccess) {

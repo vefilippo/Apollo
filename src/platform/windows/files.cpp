@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <format>
 #include <utility>
 
@@ -203,82 +204,177 @@ namespace platf::files {
     };
 
     /**
-     * Whether a symbolic link or junction points straight at something that isn't a local drive.
+     * The path that a link target or drive definition in the kernel's form (`\??\...`) stands for,
+     * or bad_path if that isn't on a local drive.
+     */
+    result_t<std::wstring> from_kernel_form(std::wstring_view target) {
+      if (!target.starts_with(L"\\??\\")) {
+        return std::unexpected(error_e::bad_path);
+      }
+      target.remove_prefix(4);
+
+      auto root = target.substr(0, target.find(L'\\'));
+      bool volume = root.starts_with(L"Volume{") && root.ends_with(L'}');
+      bool drive = root.size() == 2 && drive_letter(root[0]) && root[1] == L':';
+      if (!volume && !drive) {
+        return std::unexpected(error_e::bad_path);
+      }
+      return L"\\\\?\\" + std::wstring {target};
+    }
+
+    /// Put a path together again after replacing its beginning.
+    std::wstring with_rest(std::wstring path, std::wstring_view rest) {
+      while (path.ends_with(L'\\')) {
+        path.pop_back();
+      }
+      path += rest;
+      if (path.find(L'\\', 4) == path.npos) {
+        path += L'\\';  // a root needs it
+      }
+      return path;
+    }
+
+    /**
+     * Where a symbolic link or junction points, or std::nullopt if this isn't one.
      * Reads the link itself without following it, so nothing is sent anywhere.
      */
-    bool leads_off_disk(const std::wstring &link) {
+    result_t<std::optional<std::wstring>> link_target(const std::wstring &link) {
       handle_t handle {CreateFileW(link.c_str(), FILE_READ_ATTRIBUTES, SHARE_ALL, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
       if (!handle) {
-        return false;
+        return last_error();
       }
 
       alignas(reparse_data_t) std::array<std::byte, MAXIMUM_REPARSE_DATA_BUFFER_SIZE> buffer {};
       DWORD size;
       if (!DeviceIoControl(handle.get(), FSCTL_GET_REPARSE_POINT, nullptr, 0, buffer.data(), buffer.size(), &size, nullptr)) {
-        return false;
+        return last_error();
       }
 
       auto data = reinterpret_cast<const reparse_data_t *>(buffer.data());
       const WCHAR *names;
+      bool relative = false;
       if (data->tag == IO_REPARSE_TAG_SYMLINK) {
-        if (data->symlink.flags & 1) {  // SYMLINK_FLAG_RELATIVE
-          return false;
-        }
         names = data->symlink.names;
+        relative = data->symlink.flags & 1;  // SYMLINK_FLAG_RELATIVE
       } else if (data->tag == IO_REPARSE_TAG_MOUNT_POINT) {
         names = data->mount_point.names;
+      } else if (IsReparseTagNameSurrogate(data->tag)) {
+        return std::unexpected(error_e::bad_path);  // some other kind of link
       } else {
-        return false;  // not a link: cloud placeholder, compressed file...
+        return std::nullopt;  // cloud placeholder, compressed file...
       }
 
       auto names_start = (std::size_t) ((const std::byte *) names - buffer.data());
       if (names_start + data->target_offset + data->target_length > size) {
-        return true;
+        return std::unexpected(error_e::bad_path);
       }
       std::wstring_view target {names + data->target_offset / sizeof(WCHAR), data->target_length / sizeof(WCHAR)};
-      if (!target.starts_with(L"\\??\\")) {
-        return true;
+
+      if (!relative) {
+        auto path = from_kernel_form(target);
+        if (!path) {
+          return std::unexpected(path.error());
+        }
+        return *path;
       }
-      target.remove_prefix(4);
-      if (target.starts_with(L"Volume{")) {
-        return false;
+
+      // Relative to the folder of the link, or to its drive with a leading backslash
+      auto root_end = link.find(L'\\', 4);
+      auto path = link.substr(0, target.starts_with(L'\\') ? root_end : link.rfind(L'\\'));
+      while (!target.empty()) {
+        auto end = target.find(L'\\');
+        auto part = target.substr(0, end);
+        target.remove_prefix(end == target.npos ? target.size() : end + 1);
+        if (part == L"..") {
+          if (path.size() > root_end) {
+            path.resize(path.rfind(L'\\'));
+          }
+        } else if (!part.empty() && part != L".") {
+          path += L'\\';
+          path += part;
+        }
       }
-      return target.size() < 2 || !drive_letter(target[0]) || target[1] != L':' || drive_type(target[0]) == DRIVE_REMOTE;
+      return with_rest(path, L"");
     }
 
-    /// Refuse a valid path that isn't on a local drive, before opening it.
+    /**
+     * Resolve every link on the way to a file, one step at a time, and refuse it if any step leads
+     * away from the local drives. The file system isn't asked to follow a link before that is known.
+     */
+    std::optional<error_e> check_way(std::wstring path) {
+      constexpr int MAX_STEPS = 64;
+
+      for (int step = 0; step < MAX_STEPS; ++step) {
+        auto root_end = path.find(L'\\', 4);
+
+        if (root_end == 6 && path[5] == L':') {
+          const wchar_t drive[] {path[4], L':', 0};
+          wchar_t device[1024] {};
+          if (!QueryDosDeviceW(drive, device, 1023)) {
+            return error_e::not_found;
+          }
+          std::wstring_view target {device};
+          if (target.starts_with(L"\\??\\")) {
+            // Made with "subst": a folder posing as a drive
+            auto folder = from_kernel_form(target);
+            if (!folder) {
+              return folder.error();
+            }
+            path = with_rest(*folder, path.substr(root_end));
+            continue;
+          }
+          for (auto network : {L"\\Device\\Mup"sv, L"\\Device\\LanmanRedirector"sv, L"\\Device\\WebDavRedirector"sv}) {
+            if (target.starts_with(network)) {
+              return error_e::bad_path;
+            }
+          }
+          switch (drive_type(path[4])) {
+            case DRIVE_FIXED:
+            case DRIVE_REMOVABLE:
+            case DRIVE_CDROM:
+            case DRIVE_RAMDISK:
+              break;
+            case DRIVE_NO_ROOT_DIR:
+              return error_e::not_found;
+            default:
+              return error_e::bad_path;
+          }
+        }
+
+        bool followed = false;
+        for (auto end = root_end; end != path.npos && end + 1 < path.size();) {
+          end = path.find(L'\\', end + 1);
+          auto part = path.substr(0, end);
+          auto attributes = GetFileAttributesW(part.c_str());
+          if (attributes == INVALID_FILE_ATTRIBUTES) {
+            return to_error(GetLastError());
+          }
+          if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            continue;
+          }
+          auto target = link_target(part);
+          if (!target) {
+            return target.error();
+          }
+          if (*target) {
+            path = with_rest(**target, end == path.npos ? L""sv : std::wstring_view {path}.substr(end));
+            followed = true;
+            break;
+          }
+        }
+        if (!followed) {
+          return std::nullopt;
+        }
+      }
+      return error_e::bad_path;  // links in a circle
+    }
+
+    /// Refuse a path that isn't on a local drive, before opening it.
     std::optional<error_e> check_before_open(const std::string &path) {
       if (!api::valid_path(path)) {
         return error_e::bad_path;
       }
-
-      auto wide = verbatim(path);
-      switch (drive_type(wide[4])) {
-        case DRIVE_FIXED:
-        case DRIVE_REMOVABLE:
-        case DRIVE_CDROM:
-        case DRIVE_RAMDISK:
-          break;
-        case DRIVE_NO_ROOT_DIR:
-          return error_e::not_found;
-        default:
-          return error_e::bad_path;
-      }
-
-      // Look at each folder on the way for a link that leads to the network. This misses links
-      // behind links, which check_opened() catches.
-      for (std::size_t end = 6; end != wide.npos;) {
-        end = wide.find(L'\\', end + 1);
-        auto part = wide.substr(0, end);
-        auto attributes = GetFileAttributesW(part.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES) {
-          continue;
-        }
-        if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) && leads_off_disk(part)) {
-          return error_e::bad_path;
-        }
-      }
-      return std::nullopt;
+      return check_way(verbatim(path));
     }
 
     /// Where an open file or folder really is; empty if that isn't on a drive letter.
@@ -320,6 +416,151 @@ namespace platf::files {
   }
 
   namespace {
+    /// The volume's own name for a file or folder, with long names; the same whatever way led there.
+    std::wstring volume_path(HANDLE handle) {
+      std::wstring path(32768, L'\0');
+      auto length = GetFinalPathNameByHandleW(handle, path.data(), path.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+      if (length == 0 || length >= path.size()) {
+        return {};
+      }
+      path.resize(length);
+      while (path.ends_with(L'\\')) {
+        path.pop_back();
+      }
+      return path;
+    }
+
+    bool same_text(std::wstring_view a, std::wstring_view b) {
+      return a.size() == b.size() && CompareStringOrdinal(a.data(), a.size(), b.data(), b.size(), TRUE) == CSTR_EQUAL;
+    }
+
+    std::optional<FILE_ID_INFO> file_id(HANDLE handle) {
+      FILE_ID_INFO id {};
+      if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
+        return id;
+      }
+      BY_HANDLE_FILE_INFORMATION info;  // FAT and exFAT
+      if (GetFileInformationByHandle(handle, &info)) {
+        id = {};
+        id.VolumeSerialNumber = info.dwVolumeSerialNumber;
+        std::memcpy(&id.FileId, &info.nFileIndexHigh, sizeof(DWORD) * 2);
+        return id;
+      }
+      return std::nullopt;
+    }
+
+    std::filesystem::path protected_folder;
+    std::vector<std::filesystem::path> protected_files;
+
+    /**
+     * The protected files as they are at this moment; they can be replaced while the program runs.
+     * Must be made before impersonating, because the user may not be allowed to look at them.
+     */
+    class guard_t {
+    public:
+      guard_t() {
+        if (!protected_folder.empty()) {
+          add(protected_folder, true);
+        }
+        for (auto &file : protected_files) {
+          add(file, false);
+        }
+      }
+
+      bool refuses(HANDLE handle) const {
+        if (refuse_all) {
+          return true;
+        }
+        if (folders.empty() && files.empty()) {
+          return false;
+        }
+        auto path = volume_path(handle);
+        auto id = file_id(handle);
+        if (path.empty() || !id) {
+          return true;  // can't tell
+        }
+        return refuses_path(path) || std::ranges::any_of(ids, [&](const FILE_ID_INFO &other) {
+                 return std::memcmp(&*id, &other, sizeof(other)) == 0;
+               });
+      }
+
+      /// Whether this name in an open folder is a protected file, also one that doesn't exist now.
+      bool refuses_name(HANDLE folder, const std::wstring &name) const {
+        if (refuse_all) {
+          return true;
+        }
+        if (folders.empty() && files.empty()) {
+          return false;
+        }
+        auto path = volume_path(folder);
+        return path.empty() || refuses_path(path + L'\\' + name);
+      }
+
+    private:
+      bool refuses_path(std::wstring_view path) const {
+        for (auto &folder : folders) {
+          if (path.size() >= folder.size() && same_text(path.substr(0, folder.size()), folder) && (path.size() == folder.size() || path[folder.size()] == L'\\')) {
+            return true;
+          }
+        }
+        return std::ranges::any_of(files, [&](const std::wstring &file) {
+          return same_text(path, file);
+        });
+      }
+
+      void add(const std::filesystem::path &path, bool folder) {
+        std::error_code ec;
+        auto full = std::filesystem::absolute(path, ec).lexically_normal().make_preferred().wstring();
+        if (ec || full.size() < 3 || full[1] != L':') {
+          return;  // on a network share, which no request can reach
+        }
+        // What doesn't exist yet is known by its nearest folder that does
+        std::wstring missing;
+        while (true) {
+          handle_t handle {CreateFileW((L"\\\\?\\" + full).c_str(), FILE_READ_ATTRIBUTES, SHARE_ALL, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+          if (handle) {
+            auto real = volume_path(handle.get());
+            auto id = file_id(handle.get());
+            if (real.empty() || !id) {
+              refuse_all = true;
+              return;
+            }
+            (folder ? folders : files).push_back(real + missing);
+            if (missing.empty()) {
+              ids.push_back(*id);
+            }
+            return;
+          }
+          auto code = GetLastError();
+          if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND && code != ERROR_NOT_READY && code != ERROR_INVALID_DRIVE) {
+            if (GetDriveTypeW(full.substr(0, 3).c_str()) == DRIVE_REMOTE) {
+              return;
+            }
+            // Better no file transfer than one that gives these away
+            BOOST_LOG(warning) << "Files: refusing everything, because "sv << to_utf8(full) << " can't be checked: "sv << code;
+            refuse_all = true;
+            return;
+          }
+          auto slash = full.rfind(L'\\');
+          if (slash == full.npos || slash < 3) {
+            if (full.size() <= 3) {
+              return;  // no such drive
+            }
+            missing = L'\\' + full.substr(3) + missing;
+            full.resize(3);
+            continue;
+          }
+          missing = full.substr(slash) + missing;
+          full.resize(slash);
+        }
+      }
+
+      std::vector<std::wstring> folders;
+      std::vector<std::wstring> files;
+      std::vector<FILE_ID_INFO> ids;
+      bool refuse_all = false;
+    };
+
     struct opened_t {
       handle_t handle;
       BY_HANDLE_FILE_INFORMATION info;
@@ -338,7 +579,7 @@ namespace platf::files {
     };
 
     /// Open an existing file or folder. Must be called while impersonating.
-    result_t<opened_t> open_existing(const std::string &path, DWORD access, bool folder) {
+    result_t<opened_t> open_existing(const guard_t &guard, const std::string &path, DWORD access, bool folder) {
       if (auto error = check_before_open(path)) {
         return std::unexpected(*error);
       }
@@ -351,6 +592,9 @@ namespace platf::files {
       }
       if (auto error = check_opened(opened.handle.get())) {
         return std::unexpected(*error);
+      }
+      if (guard.refuses(opened.handle.get())) {
+        return std::unexpected(error_e::access_denied);
       }
       if (!GetFileInformationByHandle(opened.handle.get(), &opened.info)) {
         return last_error();
@@ -496,6 +740,18 @@ namespace platf::files {
       return reduced;
     }
 
+    /// Windows allows names that aren't valid UTF-16; those have no UTF-8 form to ask for them by.
+    bool well_formed(std::wstring_view text) {
+      for (std::size_t i = 0; i < text.size(); ++i) {
+        if (IS_HIGH_SURROGATE(text[i]) && i + 1 < text.size() && IS_LOW_SURROGATE(text[i + 1])) {
+          ++i;
+        } else if (text[i] >= HIGH_SURROGATE_START && text[i] <= LOW_SURROGATE_END) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     std::string drive_label(wchar_t letter, const wchar_t *volume_name) {
       auto drive = std::string {(char) letter} + ':';
       return *volume_name ? std::format("{} ({})", to_utf8(volume_name), drive) : drive;
@@ -516,14 +772,11 @@ namespace platf::files {
         return;
       }
       do {
-        // Exactly our own form, so nothing of the user's is ever taken for a leftover
-        std::wstring_view name {found.cFileName};
+        // Exactly our own form, which no upload can have as its name, so nothing of the user's is
+        // taken for a leftover. Not only hidden ones: a crash can come just before the renaming,
+        // when the file is visible already.
         constexpr DWORD unlike_ours = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
-        if (
-          name.size() != prefix.size() + 32 + suffix.size() || !name.starts_with(prefix) || !name.ends_with(suffix) ||
-          name.substr(prefix.size(), 32).find_first_not_of(L"0123456789abcdef") != name.npos ||
-          !(found.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) || (found.dwFileAttributes & unlike_ours)
-        ) {
+        if (!well_formed(found.cFileName) || !api::temp_name(to_utf8(found.cFileName)) || (found.dwFileAttributes & unlike_ours)) {
           continue;
         }
         auto modified = ((std::int64_t) found.ftLastWriteTime.dwHighDateTime << 32) | found.ftLastWriteTime.dwLowDateTime;
@@ -566,6 +819,7 @@ namespace platf::files {
       }
 
       result_t<api::finished_t> finish() override {
+        guard_t guard;
         impersonation_t user {token};
         if (!user) {
           return std::unexpected(error_e::access_denied);
@@ -583,9 +837,19 @@ namespace platf::files {
         }
 
         auto folder = temp.substr(0, temp.rfind(L'\\') + 1);
+        handle_t open_folder {CreateFileW(folder.c_str(), FILE_READ_ATTRIBUTES, SHARE_ALL, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+        if (!open_folder) {
+          return last_error();
+        }
+        if (guard.refuses(open_folder.get()) || guard.refuses_name(open_folder.get(), from_utf8(name))) {
+          return std::unexpected(error_e::access_denied);
+        }
         DWORD code = ERROR_ALREADY_EXISTS;
         for (int n = 0; n < MAX_NUMBERED_NAMES; ++n) {
           auto used_name = api::numbered_name(name, n);
+          if (n > 0 && guard.refuses_name(open_folder.get(), from_utf8(used_name))) {
+            continue;
+          }
           code = rename(folder + from_utf8(used_name));
           if (code == ERROR_SUCCESS) {
             file = {};
@@ -736,14 +1000,30 @@ namespace platf::files {
     return token;
   }
 
+  std::string user_id(const user_token_t &token) {
+    auto user = token_info<TOKEN_USER>(token.get(), TokenUser);
+    wchar_t *text = nullptr;
+    if (user.empty() || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(user.data())->User.Sid, &text)) {
+      return {};
+    }
+    auto id = to_utf8(text);
+    LocalFree(text);
+    return id;
+  }
+
+  void protect(const std::filesystem::path &folder, const std::vector<std::filesystem::path> &files) {
+    protected_folder = folder;
+    protected_files = files;
+  }
+
   result_t<std::vector<api::place_t>> places(const user_token_t &token) {
-    impersonation_t user {token};
-    if (!user) {
+    if (!token) {
       return std::unexpected(error_e::access_denied);
     }
 
-    std::vector<api::place_t> places;
-    const std::pair<const char *, const KNOWNFOLDERID *> folders[] {
+    // Asked with the user's token but as ourselves: the function doesn't support impersonation
+    std::vector<api::place_t> folders;
+    const std::pair<const char *, const KNOWNFOLDERID *> known[] {
       {"desktop", &FOLDERID_Desktop},
       {"documents", &FOLDERID_Documents},
       {"downloads", &FOLDERID_Downloads},
@@ -751,16 +1031,27 @@ namespace platf::files {
       {"videos", &FOLDERID_Videos},
       {"music", &FOLDERID_Music},
     };
-    for (auto &[kind, id] : folders) {
+    for (auto &[kind, id] : known) {
       PWSTR wide = nullptr;
       // DONT_VERIFY: Windows would contact the server of a folder that was moved to a network share
-      if (SUCCEEDED(SHGetKnownFolderPath(*id, KF_FLAG_DONT_VERIFY, token.get(), &wide))) {
+      if (SUCCEEDED(SHGetKnownFolderPath(*id, KF_FLAG_DONT_VERIFY, token.get(), &wide)) && well_formed(wide)) {
         auto path = to_utf8(wide);
-        if (open_existing(path, FILE_READ_ATTRIBUTES, true)) {
-          places.push_back({kind, path, path.substr(path.rfind('\\') + 1)});
-        }
+        folders.push_back({kind, path, path.substr(path.rfind('\\') + 1)});
       }
       CoTaskMemFree(wide);
+    }
+
+    guard_t guard;
+    impersonation_t user {token};
+    if (!user) {
+      return std::unexpected(error_e::access_denied);
+    }
+
+    std::vector<api::place_t> places;
+    for (auto &folder : folders) {
+      if (open_existing(guard, folder.path, FILE_READ_ATTRIBUTES, true)) {
+        places.push_back(std::move(folder));
+      }
     }
 
     auto drives = GetLogicalDrives();
@@ -797,12 +1088,13 @@ namespace platf::files {
     };
 
     std::vector<found_t> found;
+    guard_t guard;
     {
       impersonation_t user {token};
       if (!user) {
         return std::unexpected(error_e::access_denied);
       }
-      auto folder = open_existing(path, FILE_LIST_DIRECTORY | SYNCHRONIZE, true);
+      auto folder = open_existing(guard, path, FILE_LIST_DIRECTORY | SYNCHRONIZE, true);
       if (!folder) {
         return std::unexpected(folder.error());
       }
@@ -813,7 +1105,7 @@ namespace platf::files {
         while (true) {
           auto entry = reinterpret_cast<const FILE_FULL_DIR_INFO *>(at);
           std::wstring name {entry->FileName, entry->FileNameLength / sizeof(wchar_t)};
-          if (name != L"." && name != L"..") {
+          if (name != L"." && name != L".." && well_formed(name)) {
             found.push_back({std::move(name), entry->FileAttributes, (std::uint64_t) entry->EndOfFile.QuadPart, entry->LastWriteTime.QuadPart});
           }
           if (entry->NextEntryOffset == 0) {
@@ -862,12 +1154,13 @@ namespace platf::files {
   }
 
   result_t<api::stat_t> stat(const user_token_t &token, const std::string &path) {
+    guard_t guard;
     impersonation_t user {token};
     if (!user) {
       return std::unexpected(error_e::access_denied);
     }
     // Asks for the content too, so a file that can't be read is refused here already
-    auto file = open_existing(path, GENERIC_READ, false);
+    auto file = open_existing(guard, path, GENERIC_READ, false);
     if (!file) {
       return std::unexpected(file.error());
     }
@@ -875,11 +1168,12 @@ namespace platf::files {
   }
 
   result_t<api::piece_t> read(const user_token_t &token, const std::string &path, const std::string &tag, std::uint64_t offset, std::uint64_t length) {
+    guard_t guard;
     impersonation_t user {token};
     if (!user) {
       return std::unexpected(error_e::access_denied);
     }
-    auto file = open_existing(path, GENERIC_READ, false);
+    auto file = open_existing(guard, path, GENERIC_READ, false);
     if (!file) {
       return std::unexpected(file.error());
     }
@@ -917,19 +1211,24 @@ namespace platf::files {
   }
 
   result_t<api::sink_ptr_t> open_upload(const user_token_t &token, const std::string &dir, const std::string &name, std::uint64_t size, const std::string &id) {
-    if (!api::valid_name(name)) {
+    // A finished file under the temporary form would later be taken for a leftover
+    if (!api::valid_name(name) || api::temp_name(name)) {
       return std::unexpected(error_e::bad_path);
     }
 
+    guard_t guard;
     std::unique_ptr<file_sink_t> sink;
     {
       impersonation_t user {token};
       if (!user) {
         return std::unexpected(error_e::access_denied);
       }
-      auto folder = open_existing(dir, FILE_READ_ATTRIBUTES, true);
+      auto folder = open_existing(guard, dir, FILE_READ_ATTRIBUTES, true);
       if (!folder) {
         return std::unexpected(folder.error());
+      }
+      if (guard.refuses_name(folder->handle.get(), from_utf8(name))) {
+        return std::unexpected(error_e::access_denied);
       }
       // From here on by its real path, so a link in dir can't be pointed elsewhere in between
       auto real_dir = final_path(folder->handle.get());

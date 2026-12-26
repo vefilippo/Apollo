@@ -6,6 +6,7 @@
 
 // standard includes
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -50,6 +51,18 @@ namespace platf::files {
    * @return no_user if nobody is signed in, access_denied if no normal-user token could be made.
    */
   api::result_t<user_token_t> console_user_token();
+
+  /// Identifies the user of a token (their SID); empty on failure.
+  std::string user_id(const user_token_t &token);
+
+  /**
+   * @brief Set what is refused with access_denied to everyone: this program's own configuration.
+   * @details Compared by what was really opened, so links, short names and case make no difference.
+   *          Call before any other function is in use.
+   * @param folder Refused with everything in it.
+   * @param files Refused wherever they are, also under another hard link, and as the name of an upload.
+   */
+  void protect(const std::filesystem::path &folder, const std::vector<std::filesystem::path> &files);
 
   /**
    * @brief Refuse an open handle that isn't a file or folder on a local disk.

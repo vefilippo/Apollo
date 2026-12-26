@@ -1597,8 +1597,11 @@ editing the `conf` file in a text editor. Use the examples as reference.
         <td colspan="2">
             Let paired devices with the file permissions browse this PC and copy files to and from it while
             they are streaming. They can reach everything the logged-in Windows user can, on local drives.
-            Check each device's permissions on the Clients page first: *File Download* lets it read files,
+            Check each device's permissions on the PIN page first: *File Download* lets it read files,
             *File Upload* lets it add new ones. Existing files are never changed, replaced or deleted.
+            A device that may upload can also place programs that start with Windows, so allow *File Upload*
+            only for devices you trust. This program's own configuration, log and credentials are never
+            reachable.
             @note{Applies to Windows only.}
         </td>
     </tr>

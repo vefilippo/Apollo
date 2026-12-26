@@ -81,6 +81,9 @@ namespace files {
   /// Whether this is a single, ordinary file name.
   bool valid_name(std::string_view utf8);
 
+  /// Whether this is the name of an unfinished upload's temporary file.
+  bool temp_name(std::string_view name);
+
   /// `name (n).ext`; the name itself when n is 0. Shortened if needed to stay a valid name.
   std::string numbered_name(std::string_view name, int n);
 
@@ -129,6 +132,7 @@ namespace files {
     failed,
     expired,
     stopped,
+    user_changed,  ///< Another user signed in to the computer
   };
 
   /// Where the bytes of one upload go.
@@ -143,6 +147,14 @@ namespace files {
   };
 
   using sink_ptr_t = std::unique_ptr<sink_t>;
+
+  struct upload_request_t {
+    std::string key;  ///< Chosen by the client; repeating it finds the same upload
+    std::string dir;
+    std::string name;
+    std::uint64_t size;
+    std::string owner;  ///< The user whose files these are
+  };
 
   struct chunk_error_t {
     error_e error;
@@ -164,20 +176,36 @@ namespace files {
     /**
      * @brief Open an upload, or find the one this client already opened with this key.
      * @param factory Creates the sink; called at most once, and not for a repeated key.
+     * @return bad_request if the key was used for another file.
      */
-    result_t<std::string> start(const std::string &client, const std::string &key, std::uint64_t size, const factory_t &factory);
+    result_t<std::string> start(const std::string &client, const upload_request_t &request, const factory_t &factory);
 
-    /// @return The bytes received so far.
-    std::expected<std::uint64_t, chunk_error_t> chunk(const std::string &client, const std::string &id, std::uint64_t offset, std::string_view bytes);
+    /**
+     * @param owner The user signed in now. If that isn't who started the upload, it is discarded.
+     * @return The bytes received so far.
+     */
+    std::expected<std::uint64_t, chunk_error_t> chunk(const std::string &client, const std::string &id, const std::string &owner, std::uint64_t offset, std::string_view bytes);
 
-    result_t<finished_t> finish(const std::string &client, const std::string &id);
+    /// @param owner As for chunk().
+    result_t<finished_t> finish(const std::string &client, const std::string &id, const std::string &owner);
 
-    /// Discard an open upload. Does nothing for an unknown, finished or foreign id.
+    /**
+     * @brief Give up an open upload. Does nothing for an unknown, finished or foreign id.
+     * @details Never waits, not even for a write to this upload that is stuck. The id is unknown from
+     *          now on; the file is removed by the next dispose_cancelled().
+     */
     void cancel(const std::string &client, const std::string &id);
+
+    /// Discard cancelled uploads that aren't in use. @return Whether none are left.
+    bool dispose_cancelled();
 
     /// Discard idle uploads and forget old finished ones.
     void expire();
 
+    /// Discard every upload that isn't in use. @return Whether none are left.
+    bool discard_unused();
+
+    /// Discard every upload, waiting for those in use.
     void discard_all();
 
   private:
@@ -192,5 +220,6 @@ namespace files {
     // Lock order: an upload's own mutex may be held when taking this one, never the reverse.
     std::mutex mutex;
     std::unordered_map<std::string, upload_ptr_t> uploads;
+    std::vector<upload_ptr_t> cancelled;  ///< No longer in uploads, but not discarded yet
   };
 }  // namespace files
