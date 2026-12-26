@@ -7,6 +7,7 @@
 
 // standard includes
 #include <atomic>
+#include <functional>
 #include <map>
 #include <thread>
 
@@ -44,6 +45,7 @@ namespace {
     std::uint64_t list_limit = 0;
     std::string client = "client-uuid";
     std::string user = "me";
+    std::function<void()> on_discard;
   };
 
   class fake_sink_t: public files::sink_t {
@@ -79,6 +81,9 @@ namespace {
     }
 
     void discard(files::end_e) override {
+      if (world.on_discard) {
+        world.on_discard();
+      }
       ++world.discarded;
     }
 
@@ -766,6 +771,9 @@ TEST_F(FilesHttp, DownloadLogTellsTheTruth) {
   ask["offset"] = 5;
   post("read", ask);
   EXPECT_EQ(lines_with(name), 1);
+  ask["offset"] = 0;
+  post("read", ask);  // a repeated request, not another download
+  EXPECT_EQ(lines_with(name), 1);
   be_client("another");
   post("read", ask);
   EXPECT_EQ(lines_with(name), 2);
@@ -856,6 +864,7 @@ namespace {
     files::limits_t limits() override {
       files::limits_t limits;
       limits.housekeeping = 500ms;
+      limits.download_logged = 300ms;
       limits.stop_grace = 100ms;
       limits.stop_limit = 600ms;
       return limits;
@@ -911,6 +920,49 @@ TEST_F(FilesHttpQuick, StopCancelsDiskCalls) {
   std::this_thread::sleep_for(100ms);
   service->stop();
   EXPECT_EQ(code, (DWORD) ERROR_OPERATION_ABORTED);
+  CloseHandle(pipe);
+}
+#endif
+
+TEST_F(FilesHttpQuick, EveryDownloadFromTheStartIsLogged) {
+  auto name = unique("again");
+  auto path = "C:\\" + name;
+  world.files[path] = "0123456789";
+  json ask {{"path", path}, {"tag", "tag"}, {"offset", 0}, {"length", 5}};
+  for (int i = 0; i < 5; ++i) {
+    post("read", ask);
+  }
+  EXPECT_EQ(lines_with(name), 1);
+  std::this_thread::sleep_for(400ms);
+  ask["offset"] = 5;
+  post("read", ask);  // goes on with the first one
+  EXPECT_EQ(lines_with(name), 1);
+  ask["offset"] = 0;
+  for (int i = 0; i < 5; ++i) {
+    post("read", ask);
+  }
+  EXPECT_EQ(lines_with(name), 2);
+}
+
+#ifdef _WIN32
+/// Removing the files of open uploads must not be cancelled along with the stuck disk calls.
+TEST_F(FilesHttpQuick, StopLetsUploadsBeRemoved) {
+  constexpr auto PIPE = L"\\\\.\\pipe\\opossum-files-test-discard";
+  auto pipe = CreateNamedPipeW(PIPE, PIPE_ACCESS_INBOUND, 0, 1, 0, 0, 0, nullptr);
+  ASSERT_NE(pipe, INVALID_HANDLE_VALUE);
+  std::atomic<DWORD> code = 0;
+  start(6);
+  world.on_discard = [&]() {
+    code = ConnectNamedPipe(pipe, nullptr) ? ERROR_SUCCESS : GetLastError();
+  };
+  std::thread slow_disk([&]() {
+    std::this_thread::sleep_for(300ms);  // longer than stop_grace
+    CloseHandle(CreateFileW(PIPE, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+  });
+  service->stop();
+  slow_disk.join();
+  EXPECT_EQ(code, (DWORD) ERROR_SUCCESS);
+  EXPECT_EQ(world.discarded, 1);
   CloseHandle(pipe);
 }
 #endif

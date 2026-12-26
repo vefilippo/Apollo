@@ -24,7 +24,9 @@
 // local includes
 #include "files.h"
 #include "misc.h"
+#include "src/config.h"
 #include "src/logging.h"
+#include "src/platform/common.h"
 
 using namespace std::literals;
 
@@ -35,6 +37,8 @@ namespace platf {
 namespace platf::files {
   using api::error_e;
   using api::result_t;
+
+  decltype(&GetFinalPathNameByHandleW) final_path_query = GetFinalPathNameByHandleW;
 
   namespace {
     constexpr DWORD SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -383,10 +387,10 @@ namespace platf::files {
     std::wstring final_path(HANDLE handle) {
       for (DWORD flags : {FILE_NAME_NORMALIZED, FILE_NAME_OPENED}) {
         std::wstring path(1024, L'\0');
-        auto length = GetFinalPathNameByHandleW(handle, path.data(), path.size(), flags | VOLUME_NAME_DOS);
+        auto length = final_path_query(handle, path.data(), path.size(), flags | VOLUME_NAME_DOS);
         if (length >= path.size()) {
           path.resize(length + 1);
-          length = GetFinalPathNameByHandleW(handle, path.data(), path.size(), flags | VOLUME_NAME_DOS);
+          length = final_path_query(handle, path.data(), path.size(), flags | VOLUME_NAME_DOS);
         }
         if (length == 0 || length >= path.size()) {
           continue;
@@ -417,18 +421,35 @@ namespace platf::files {
   }
 
   namespace {
-    /// The volume's own name for a file or folder, with long names; the same whatever way led there.
-    std::wstring volume_path(HANDLE handle) {
-      std::wstring path(32768, L'\0');
-      auto length = GetFinalPathNameByHandleW(handle, path.data(), path.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
-      if (length == 0 || length >= path.size()) {
+    struct volume_path_t {
+      std::wstring path;  ///< Empty if unknown
+      bool normalized;  ///< Whether it has long names and is the same whatever way led there
+    };
+
+    /// The volume's own name for a file or folder. Some RAM disks and user-made drives can't normalize it.
+    volume_path_t volume_path(HANDLE handle) {
+      for (DWORD flags : {FILE_NAME_NORMALIZED, FILE_NAME_OPENED}) {
+        std::wstring path(32768, L'\0');
+        auto length = final_path_query(handle, path.data(), path.size(), flags | VOLUME_NAME_NT);
+        if (length == 0 || length >= path.size()) {
+          continue;
+        }
+        path.resize(length);
+        while (path.ends_with(L'\\')) {
+          path.pop_back();
+        }
+        return {path, flags == FILE_NAME_NORMALIZED};
+      }
+      return {};
+    }
+
+    /// The `\Device\Name` that a volume_path() starts with; empty if it doesn't.
+    std::wstring_view device_of(std::wstring_view path) {
+      constexpr auto start = L"\\Device\\"sv;
+      if (!path.starts_with(start)) {
         return {};
       }
-      path.resize(length);
-      while (path.ends_with(L'\\')) {
-        path.pop_back();
-      }
-      return path;
+      return path.substr(0, path.find(L'\\', start.size()));
     }
 
     bool same_text(std::wstring_view a, std::wstring_view b) {
@@ -464,23 +485,30 @@ namespace platf::files {
           add(protected_folder, true);
         }
         for (auto &file : protected_files) {
-          add(file, false);
+          if (!file.empty()) {
+            add(file, false);
+          }
         }
+      }
+
+      /// What couldn't be found out, so that it isn't protected.
+      const std::vector<std::filesystem::path> &unprotected() const {
+        return unknown;
       }
 
       bool refuses(HANDLE handle) const {
         if (refuse_all) {
           return true;
         }
-        if (folders.empty() && files.empty()) {
+        if (nothing()) {
           return false;
         }
-        auto path = volume_path(handle);
+        auto path = comparable_path(handle);
         auto id = file_id(handle);
-        if (path.empty() || !id) {
+        if (!path || !id) {
           return true;  // can't tell
         }
-        return refuses_path(path) || std::ranges::any_of(ids, [&](const FILE_ID_INFO &other) {
+        return refuses_path(*path) || std::ranges::any_of(ids, [&](const FILE_ID_INFO &other) {
                  return std::memcmp(&*id, &other, sizeof(other)) == 0;
                });
       }
@@ -490,14 +518,41 @@ namespace platf::files {
         if (refuse_all) {
           return true;
         }
-        if (folders.empty() && files.empty()) {
+        if (nothing()) {
           return false;
         }
-        auto path = volume_path(folder);
-        return path.empty() || refuses_path(path + L'\\' + name);
+        auto path = comparable_path(folder);
+        return !path || refuses_path(*path + L'\\' + name);
       }
 
     private:
+      bool nothing() const {
+        return folders.empty() && files.empty();
+      }
+
+      /**
+       * A path to compare with the protected ones, or std::nullopt if it can't be compared.
+       * One that isn't normalized may be another name for something protected, so it is only good
+       * enough on a volume that has nothing protected.
+       */
+      std::optional<std::wstring> comparable_path(HANDLE handle) const {
+        auto found = volume_path(handle);
+        auto device = device_of(found.path);
+        if (device.empty()) {
+          return std::nullopt;
+        }
+        auto here = [&](const std::wstring &other) {
+          return same_text(device, device_of(other));
+        };
+        if (std::ranges::any_of(closed_volumes, here)) {
+          return std::nullopt;
+        }
+        if (!found.normalized && (std::ranges::any_of(folders, here) || std::ranges::any_of(files, here))) {
+          return std::nullopt;
+        }
+        return found.path;
+      }
+
       bool refuses_path(std::wstring_view path) const {
         for (auto &folder : folders) {
           if (path.size() >= folder.size() && same_text(path.substr(0, folder.size()), folder) && (path.size() == folder.size() || path[folder.size()] == L'\\')) {
@@ -509,11 +564,20 @@ namespace platf::files {
         });
       }
 
-      void add(const std::filesystem::path &path, bool folder) {
+      void add(std::filesystem::path path, bool folder) {
+        auto text = path.make_preferred().wstring();
+        if (text.starts_with(L"\\\\?\\") && text.size() > 6 && drive_letter(text[4]) && text[5] == L':') {
+          text.erase(0, 4);
+        }
+        if (text.starts_with(L"\\\\")) {
+          unknown.push_back(path);  // a network share or device; absolute() would make it a folder on C:
+          return;
+        }
         std::error_code ec;
-        auto full = std::filesystem::absolute(path, ec).lexically_normal().make_preferred().wstring();
+        auto full = std::filesystem::absolute(text, ec).lexically_normal().make_preferred().wstring();
         if (ec || full.size() < 3 || full[1] != L':') {
-          return;  // on a network share, which no request can reach
+          unknown.push_back(path);
+          return;
         }
         // What doesn't exist yet is known by its nearest folder that does
         std::wstring missing;
@@ -522,11 +586,15 @@ namespace platf::files {
           if (handle) {
             auto real = volume_path(handle.get());
             auto id = file_id(handle.get());
-            if (real.empty() || !id) {
+            auto device = device_of(real.path);
+            if (device.empty() || !id) {
               refuse_all = true;
               return;
             }
-            (folder ? folders : files).push_back(real + missing);
+            if (!real.normalized) {
+              closed_volumes.emplace_back(device);
+            }
+            (folder ? folders : files).push_back(real.path + missing);
             if (missing.empty()) {
               ids.push_back(*id);
             }
@@ -535,6 +603,7 @@ namespace platf::files {
           auto code = GetLastError();
           if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND && code != ERROR_NOT_READY && code != ERROR_INVALID_DRIVE) {
             if (GetDriveTypeW(full.substr(0, 3).c_str()) == DRIVE_REMOTE) {
+              unknown.push_back(path);
               return;
             }
             // Better no file transfer than one that gives these away
@@ -545,7 +614,8 @@ namespace platf::files {
           auto slash = full.rfind(L'\\');
           if (slash == full.npos || slash < 3) {
             if (full.size() <= 3) {
-              return;  // no such drive
+              unknown.push_back(path);  // no such drive
+              return;
             }
             missing = L'\\' + full.substr(3) + missing;
             full.resize(3);
@@ -559,6 +629,8 @@ namespace platf::files {
       std::vector<std::wstring> folders;
       std::vector<std::wstring> files;
       std::vector<FILE_ID_INFO> ids;
+      std::vector<std::wstring> closed_volumes;  ///< With something protected whose full name is unknown
+      std::vector<std::filesystem::path> unknown;
       bool refuse_all = false;
     };
 
@@ -830,13 +902,6 @@ namespace platf::files {
         if (temp.empty()) {
           return std::unexpected(error_e::bad_path);
         }
-        if (auto error = mark_from_internet(temp)) {
-          return std::unexpected(*error);
-        }
-        if (!set_attributes(FILE_ATTRIBUTE_ARCHIVE)) {
-          return last_error();
-        }
-
         auto folder = temp.substr(0, temp.rfind(L'\\') + 1);
         handle_t open_folder {CreateFileW(folder.c_str(), FILE_READ_ATTRIBUTES, SHARE_ALL, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
         if (!open_folder) {
@@ -844,6 +909,13 @@ namespace platf::files {
         }
         if (guard.refuses(open_folder.get()) || guard.refuses_name(open_folder.get(), from_utf8(name))) {
           return std::unexpected(error_e::access_denied);
+        }
+
+        if (auto error = mark_from_internet(temp)) {
+          return std::unexpected(*error);
+        }
+        if (!set_attributes(FILE_ATTRIBUTE_ARCHIVE)) {
+          return last_error();
         }
         DWORD code = ERROR_ALREADY_EXISTS;
         for (int n = 0; n < MAX_NUMBERED_NAMES; ++n) {
@@ -875,7 +947,11 @@ namespace platf::files {
           return;
         }
         FILE_DISPOSITION_INFO disposition {TRUE};
-        if (!SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof(disposition))) {
+        auto delete_file = [&]() {
+          return SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof(disposition));
+        };
+        // At shutdown the disk calls of this thread may be cancelled, which was meant for an earlier one
+        if (!delete_file() && (GetLastError() != ERROR_OPERATION_ABORTED || !delete_file())) {
           BOOST_LOG(warning) << "Files: couldn't remove an unfinished upload: "sv << GetLastError();
         }
         file = {};
@@ -1015,6 +1091,27 @@ namespace platf::files {
   void protect(const std::filesystem::path &folder, const std::vector<std::filesystem::path> &files) {
     protected_folder = folder;
     protected_files = files;
+
+    guard_t guard;
+    for (auto &path : guard.unprotected()) {
+      BOOST_LOG(warning) << "Files: can't protect \""sv << to_utf8(path.wstring()) << "\" from being read or replaced by paired devices"sv;
+    }
+  }
+
+  void protect_own_files() {
+    protect(
+      platf::appdata(),
+      {
+        config::nvhttp.file_state,
+        config::nvhttp.pkey,
+        config::nvhttp.cert,
+        config::sunshine.credentials_file,
+        config::sunshine.config_file,
+        config::sunshine.log_file,
+        config::sunshine.log_file.empty() ? "" : config::sunshine.log_file + ".backup",  // made by logging::init()
+        config::stream.file_apps,
+      }
+    );
   }
 
   result_t<std::vector<api::place_t>> places(const user_token_t &token) {

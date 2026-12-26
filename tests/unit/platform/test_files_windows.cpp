@@ -3,6 +3,7 @@
  * @brief Tests for file access as the signed-in user.
  */
 #include "../../tests_common.h"
+#include "../../tests_log_checker.h"
 
 #ifdef _WIN32
 
@@ -18,8 +19,10 @@
   #include <winioctl.h>
 
   // local includes
+  #include <src/config.h>
   #include <src/platform/windows/files.h>
   #include <src/platform/windows/misc.h>
+  #include <src/utility.h>
 
 using namespace std::literals;
 using files::error_e;
@@ -112,6 +115,7 @@ namespace {
     void TearDown() override {
       EXPECT_FALSE(impersonating());
       wf::protect({}, {});
+      wf::final_path_query = GetFinalPathNameByHandleW;
       // remove_all() follows junctions and would delete what they point to, so the links go first,
       // as links. If one can't be removed, leave everything where it is.
       for (auto link = links.rbegin(); link != links.rend(); ++link) {
@@ -717,6 +721,126 @@ TEST_F(FilesWindows, OwnConfigurationIsRefused) {
   ASSERT_TRUE(sink);
   wf::protect({}, {wide("late.json")});
   expect_error((*sink)->finish(), error_e::access_denied);
+}
+
+/// The check before the renaming must come while the file is still hidden.
+TEST_F(FilesWindows, RefusedFinishLeavesTheFileHidden) {
+  auto sink = upload("late.json", 0);
+  ASSERT_TRUE(sink);
+  wf::protect({}, {wide("late.json")});
+  expect_error((*sink)->finish(), error_e::access_denied);
+  auto files = names();
+  ASSERT_EQ(files.size(), 1);
+  auto file = wide(files[0]).wstring();
+  EXPECT_TRUE(GetFileAttributesW(file.c_str()) & FILE_ATTRIBUTE_HIDDEN);
+  EXPECT_EQ(GetFileAttributesW((file + L":Zone.Identifier").c_str()), INVALID_FILE_ATTRIBUTES);  // not touched at all
+}
+
+TEST_F(FilesWindows, ConfiguredFilesAreProtected) {
+  auto log_file = config::sunshine.log_file;
+  auto apps = config::stream.file_apps;
+  auto restore = util::fail_guard([&]() {
+    config::sunshine.log_file = log_file;
+    config::stream.file_apps = apps;
+  });
+  for (auto name : {"my.log", "my.log.backup", "apps.json", "other.txt"}) {
+    write(name, "x");
+  }
+  config::sunshine.log_file = path("my.log");
+  config::stream.file_apps = "\\\\?\\" + path("apps.json");
+  wf::protect_own_files();
+  for (auto name : {"my.log", "my.log.backup", "apps.json"}) {
+    SCOPED_TRACE(name);
+    expect_error(wf::stat(token, path(name)), error_e::access_denied);
+  }
+  EXPECT_TRUE(wf::stat(token, path("other.txt")));
+}
+
+TEST_F(FilesWindows, WarnsAboutWhatCantBeProtected) {
+  auto warned = [](const std::string &file) {
+    return log_checker::line_contains("test_sunshine.log", "Files: can't protect \"" + file + "\"");
+  };
+  auto unique = std::to_string(GetTickCount64());
+  auto share = "\\\\server\\share\\" + unique;
+  auto device = "\\\\?\\GLOBALROOT\\" + unique;
+  auto good = path("not there yet " + unique);
+  wf::protect({}, {share, device, platf::from_utf8(good), ""});
+  EXPECT_TRUE(warned(share));
+  EXPECT_TRUE(warned(device));
+  EXPECT_FALSE(warned(good));
+  EXPECT_FALSE(warned(""));
+}
+
+namespace {
+  /// Everything in a folder called "ram" is on another drive, one that doesn't know normalized names.
+  DWORD WINAPI other_drive(HANDLE handle, LPWSTR out, DWORD size, DWORD flags) {
+    std::wstring path(32768, L'\0');
+    path.resize(GetFinalPathNameByHandleW(handle, path.data(), path.size(), flags));
+    if (path.find(L"\\ram") != path.npos) {
+      if (!(flags & FILE_NAME_OPENED)) {
+        SetLastError(ERROR_INVALID_FUNCTION);
+        return 0;
+      }
+      if (flags & VOLUME_NAME_NT) {
+        path.replace(0, path.find(L'\\', 8), L"\\Device\\OpossumRam");
+      }
+    }
+    if (path.size() >= size) {
+      return path.size() + 1;
+    }
+    std::copy_n(path.c_str(), path.size() + 1, out);
+    return path.size();
+  }
+
+  /// All drives are like that.
+  DWORD WINAPI no_normalized_names(HANDLE handle, LPWSTR out, DWORD size, DWORD flags) {
+    if (!(flags & FILE_NAME_OPENED)) {
+      SetLastError(ERROR_INVALID_FUNCTION);
+      return 0;
+    }
+    return GetFinalPathNameByHandleW(handle, out, size, flags);
+  }
+}  // namespace
+
+TEST_F(FilesWindows, DriveWithoutNormalizedNames) {
+  fs::create_directory(wide("conf"));
+  write("conf\\x.txt", "secret");
+  write("state.json", "secret");
+  fs::create_directory(wide("ram"));
+  write("ram\\a.txt", "abc");
+  ASSERT_TRUE(CreateHardLinkW(wide("ram\\hard.json").c_str(), wide("state.json").c_str(), nullptr));
+  wf::final_path_query = other_drive;
+  wf::protect(wide("conf"), {wide("state.json")});
+
+  EXPECT_TRUE(wf::stat(token, path("ram\\a.txt")));
+  EXPECT_TRUE(wf::list(token, path("ram"), 0, 10));
+  auto sink = wf::open_upload(token, path("ram"), "new.txt", 0, std::string(32, 'a'));
+  ASSERT_TRUE(sink);
+  EXPECT_TRUE((*sink)->finish());
+  // Still known by what they are
+  expect_error(wf::stat(token, path("ram\\hard.json")), error_e::access_denied);
+  expect_error(wf::stat(token, path("conf\\x.txt")), error_e::access_denied);
+}
+
+TEST_F(FilesWindows, OwnDriveWithoutNormalizedNames) {
+  fs::create_directory(wide("conf"));
+  write("conf\\x.txt", "secret");
+  write("a.txt", "abc");
+  fs::create_directories(wide("ram\\conf"));
+  write("ram\\a.txt", "abc");
+
+  // Names on that drive can't be compared, so nothing on it is given out, but other drives work
+  wf::final_path_query = other_drive;
+  wf::protect(wide("ram\\conf"), {});
+  expect_error(wf::stat(token, path("ram\\a.txt")), error_e::access_denied);
+  EXPECT_TRUE(wf::stat(token, path("a.txt")));
+
+  // Known by its full name first, and then no longer
+  wf::final_path_query = no_normalized_names;
+  wf::protect(wide("conf"), {});
+  expect_error(wf::stat(token, path("conf\\x.txt")), error_e::access_denied);
+  expect_error(wf::stat(token, path("a.txt")), error_e::access_denied);
+  expect_error(wf::open_upload(token, path(), "new.txt", 0, std::string(32, 'a')), error_e::access_denied);
 }
 
 TEST(FilesWindowsToken, NoTokenNoAccess) {

@@ -64,6 +64,12 @@ namespace platf::files {
    */
   void protect(const std::filesystem::path &folder, const std::vector<std::filesystem::path> &files);
 
+  /// protect() for the configuration folder and the files that this program is configured to use.
+  void protect_own_files();
+
+  /// How to ask where an open file is. Only tests change it, to imitate other kinds of drives.
+  extern decltype(&GetFinalPathNameByHandleW) final_path_query;
+
   /**
    * @brief Refuse a path that leads away from the local drives, without opening what it leads to.
    * @details Follows links one step at a time, so no server is ever contacted.

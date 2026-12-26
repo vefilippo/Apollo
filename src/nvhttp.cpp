@@ -1696,18 +1696,7 @@ namespace nvhttp {
 
   files::host_t files_host() {
     // The web login's hash, the paired clients and the server's key are in these
-    platf::files::protect(
-      platf::appdata(),
-      {
-        config::nvhttp.file_state,
-        config::nvhttp.pkey,
-        config::nvhttp.cert,
-        config::sunshine.credentials_file,
-        config::sunshine.config_file,
-        config::sunshine.log_file,
-        config::stream.file_apps,
-      }
-    );
+    platf::files::protect_own_files();
 
     return {
       []() {

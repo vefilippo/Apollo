@@ -99,6 +99,7 @@ namespace files {
     std::size_t requests = 16;
     std::size_t requests_per_client = 8;
     std::chrono::milliseconds housekeeping = std::chrono::minutes(1);  ///< Also how long a repeated refusal stays out of the log
+    std::chrono::milliseconds download_logged = std::chrono::seconds(5);  ///< Before a download of the same file from its start is logged again
     std::chrono::milliseconds stop_grace = std::chrono::seconds(1);  ///< At shutdown, before disk calls are cancelled
     std::chrono::milliseconds stop_limit = std::chrono::seconds(5);  ///< At shutdown, before stuck threads are left behind
   };

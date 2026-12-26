@@ -258,7 +258,7 @@ namespace files {
     void release(const std::string &client, std::size_t load_t::*what);
     void log_refusal(const client_t &client, route_e route, error_e error, const std::string &path);
     void log_repeated_refusals();
-    bool first_read(const std::string &client, const std::string &path, const std::string &tag);
+    bool download_to_log(const std::string &client, const std::string &path, const std::string &tag, bool from_start);
 
     const host_t host;
     const limits_t limits;
@@ -276,12 +276,16 @@ namespace files {
     bool abandoned = false;  ///< stop() has given up waiting
     bool cancelled = false;  ///< Cancelled uploads wait to be removed
 #ifdef _WIN32
-    std::vector<HANDLE> handles;  ///< The threads, to cancel their disk calls
+    std::vector<HANDLE> handles;  ///< The workers, to cancel their disk calls
+    HANDLE cleaner = nullptr;  ///< The housekeeping thread
 #endif
 
     std::mutex log_mutex;  ///< Guards what follows
     std::map<std::tuple<std::string, std::string_view, error_e>, refusal_t> refusals;
-    std::map<crypto::sha256_t, std::chrono::steady_clock::time_point> downloads;  ///< Last read of each
+    using times_t = std::map<crypto::sha256_t, std::chrono::steady_clock::time_point>;
+    static void remember(times_t &times, const crypto::sha256_t &key, std::chrono::steady_clock::time_point now);
+    times_t downloads;  ///< Last read of each client, path and tag
+    times_t downloads_logged;  ///< Last log line of each client and path
   };
 
   service_t::service_t(host_t host, limits_t limits):
@@ -360,7 +364,11 @@ namespace files {
 #ifdef _WIN32
     if (auto handle = OpenThread(THREAD_TERMINATE, FALSE, GetCurrentThreadId())) {
       std::lock_guard lock(mutex);
-      handles.push_back(handle);
+      if (loop == &core_t::clean) {
+        cleaner = handle;
+      } else {
+        handles.push_back(handle);
+      }
     }
 #endif
     (this->*loop)();
@@ -493,6 +501,10 @@ namespace files {
       for (auto handle : core->handles) {
         CancelSynchronousIo(handle);
       }
+      // This one removes the files of open uploads: only stop it when there is no time left
+      if (core->cleaner && std::chrono::steady_clock::now() >= limit - core->limits.stop_limit / 5) {
+        CancelSynchronousIo(core->cleaner);
+      }
 #endif
       core->wake.wait_for(lock, 100ms, ended);
     }
@@ -505,6 +517,10 @@ namespace files {
       CloseHandle(handle);
     }
     core->handles.clear();
+    if (core->cleaner) {
+      CloseHandle(core->cleaner);
+      core->cleaner = nullptr;
+    }
 #endif
     lock.unlock();
 
@@ -561,30 +577,45 @@ namespace files {
     });
   }
 
-  bool service_t::core_t::first_read(const std::string &client, const std::string &path, const std::string &tag) {
+  namespace {
     constexpr auto REMEMBERED = 10min;
+  }
+
+  void service_t::core_t::remember(times_t &times, const crypto::sha256_t &key, std::chrono::steady_clock::time_point now) {
     constexpr std::size_t MOST = 1024;
 
-    auto key = crypto::hash(client + '\0' + path + '\0' + tag);
-    auto now = std::chrono::steady_clock::now();
-    std::lock_guard lock(log_mutex);
-    auto it = downloads.find(key);
-    if (it != downloads.end() && now - it->second < REMEMBERED) {
-      it->second = now;
-      return false;
-    }
-    if (it == downloads.end() && downloads.size() >= MOST) {
-      std::erase_if(downloads, [&](auto &item) {
+    if (!times.contains(key) && times.size() >= MOST) {
+      std::erase_if(times, [&](auto &item) {
         return now - item.second >= REMEMBERED;
       });
-      if (downloads.size() >= MOST) {
+      if (times.size() >= MOST) {
         // Forgetting one too early only means that it is logged again
-        downloads.erase(std::ranges::min_element(downloads, {}, [](auto &item) {
+        times.erase(std::ranges::min_element(times, {}, [](auto &item) {
           return item.second;
         }));
       }
     }
-    downloads[key] = now;
+    times[key] = now;
+  }
+
+  bool service_t::core_t::download_to_log(const std::string &client, const std::string &path, const std::string &tag, bool from_start) {
+    auto file = client + '\0' + path;
+    auto file_key = crypto::hash(file);
+    auto read_key = crypto::hash(file + '\0' + tag);
+    auto now = std::chrono::steady_clock::now();
+    auto within = [now](const times_t &times, const crypto::sha256_t &key, auto time) {
+      auto it = times.find(key);
+      return it != times.end() && now - it->second < time;
+    };
+
+    std::lock_guard lock(log_mutex);
+    bool first = !within(downloads, read_key, REMEMBERED);
+    bool again = from_start && !within(downloads_logged, file_key, limits.download_logged);
+    remember(downloads, read_key, now);
+    if (!first && !again) {
+      return false;
+    }
+    remember(downloads_logged, file_key, now);
     return true;
   }
 
@@ -739,7 +770,7 @@ namespace files {
           if (!piece) {
             return refuse(piece.error());
           }
-          if (first_read(client.uuid, file, tag)) {
+          if (download_to_log(client.uuid, file, tag, offset == 0)) {
             BOOST_LOG(info) << "Files: ["sv << client.name << "] download started: \""sv << printable(file) << "\" ("sv << piece->file_size << " bytes)"sv;
           }
           return {200, std::move(piece->bytes), "application/octet-stream"};
