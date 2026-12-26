@@ -369,14 +369,16 @@ namespace platf::files {
       return error_e::bad_path;  // links in a circle
     }
 
-    /// Refuse a path that isn't on a local drive, before opening it.
-    std::optional<error_e> check_before_open(const std::string &path) {
-      if (!api::valid_path(path)) {
-        return error_e::bad_path;
-      }
-      return check_way(verbatim(path));
-    }
+  }  // namespace
 
+  std::optional<error_e> check_before_open(const std::string &path) {
+    if (!api::valid_path(path)) {
+      return error_e::bad_path;
+    }
+    return check_way(verbatim(path));
+  }
+
+  namespace {
     /// Where an open file or folder really is; empty if that isn't on a drive letter.
     std::wstring final_path(HANDLE handle) {
       for (DWORD flags : {FILE_NAME_NORMALIZED, FILE_NAME_OPENED}) {
@@ -397,7 +399,6 @@ namespace platf::files {
       }
       return {};
     }
-
   }  // namespace
 
   std::optional<error_e> check_opened(HANDLE handle) {

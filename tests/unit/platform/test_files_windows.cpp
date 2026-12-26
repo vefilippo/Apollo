@@ -621,6 +621,8 @@ TEST_F(FilesWindows, LinkChains) {
   ASSERT_TRUE(link("real\\net", L"\\??\\UNC\\opossum-no-such-server.invalid\\share"));
   auto begin = std::chrono::steady_clock::now();
   expect_error(wf::stat(token, path("a\\net\\a.txt")), error_e::bad_path);
+  EXPECT_EQ(wf::check_before_open(path("a\\net\\a.txt")), error_e::bad_path);
+  EXPECT_EQ(wf::check_before_open(path("a\\a.txt")), std::nullopt);
   EXPECT_LT(std::chrono::steady_clock::now() - begin, 1s);
 
   ASSERT_TRUE(link("round1", L"\\??\\" + wide("round2").wstring()));

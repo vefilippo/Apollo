@@ -65,6 +65,12 @@ namespace platf::files {
   void protect(const std::filesystem::path &folder, const std::vector<std::filesystem::path> &files);
 
   /**
+   * @brief Refuse a path that leads away from the local drives, without opening what it leads to.
+   * @details Follows links one step at a time, so no server is ever contacted.
+   */
+  std::optional<::files::error_e> check_before_open(const std::string &path);
+
+  /**
    * @brief Refuse an open handle that isn't a file or folder on a local disk.
    * @details The last word on where a path led, whatever links were on the way.
    */
