@@ -292,6 +292,7 @@ namespace config {
     std::vector<prep_cmd_t> state_cmds;
     std::vector<server_cmd_t> server_cmds;
     bool speed_test;  ///< Answer speed tests from allowed paired clients (base port + 22)
+    bool file_transfer;  ///< Let allowed paired clients browse and copy files while they stream
   };
 
   extern video_t video;

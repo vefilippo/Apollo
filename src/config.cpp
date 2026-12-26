@@ -606,6 +606,7 @@ namespace config {
     {},  // state commands
     {},  // server commands
     true,  // speed_test
+    false,  // file_transfer
   };
 
   bool endline(char ch) {
@@ -1310,6 +1311,7 @@ namespace config {
     bool_f(vars, "legacy_ordering", sunshine.legacy_ordering);
     bool_f(vars, "forward_rumble", input.forward_rumble);
     bool_f(vars, "speed_test", sunshine.speed_test);
+    bool_f(vars, "file_transfer", sunshine.file_transfer);
 
     int port = sunshine.port;
     int_between_f(vars, "port"s, port, {1024 + nvhttp::PORT_HTTPS, 65535 - speedtest::PORT});

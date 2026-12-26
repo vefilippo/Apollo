@@ -24,6 +24,7 @@
 #include "config.h"
 #include "display_device.h"
 #include "file_handler.h"
+#include "files_http.h"
 #include "globals.h"
 #include "httpcommon.h"
 #include "logging.h"
@@ -150,6 +151,8 @@ namespace nvhttp {
   // uniqueID, session
   std::unordered_map<std::string, pair_session_t> map_id_sess;
   client_t client_root;
+  /// Held to change client_root or a client's name and permissions, and to look a client up from another thread.
+  std::mutex client_root_mutex;
   std::atomic<uint32_t> session_id_counter;
 
   using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response>;
@@ -363,12 +366,15 @@ namespace nvhttp {
       cert_chain.add(named_cert);
     }
 
+    std::lock_guard lock(client_root_mutex);
     client_root = client;
   }
 
   void add_authorized_client(const p_named_cert_t& named_cert_p) {
-    client_t &client = client_root;
-    client.named_devices.push_back(named_cert_p);
+    {
+      std::lock_guard lock(client_root_mutex);
+      client_root.named_devices.push_back(named_cert_p);
+    }
 
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
     system_tray::update_tray_paired(named_cert_p->name);
@@ -1667,6 +1673,41 @@ namespace nvhttp {
     return;
   }
 
+#ifdef _WIN32
+  /**
+   * @brief The current entry of the client that made a connection.
+   * @details A connection can outlive a change to its client, so what was found when it was made isn't enough.
+   */
+  std::optional<files::client_t> current_client(const std::shared_ptr<void> &identity) {
+    if (!identity) {
+      return std::nullopt;
+    }
+    auto known = std::static_pointer_cast<crypto::named_cert_t>(identity);
+
+    std::lock_guard lock(client_root_mutex);
+    for (auto &client : client_root.named_devices) {
+      if (client->uuid == known->uuid && client->cert == known->cert) {
+        return files::client_t {client->uuid, client->name, client->perm};
+      }
+    }
+    return std::nullopt;
+  }
+
+  files::host_t files_host() {
+    return {
+      []() {
+        return config::sunshine.file_transfer;
+      },
+      current_client,
+      [](const std::string &uuid) {
+        auto connected = rtsp_stream::get_all_session_uuids();
+        return std::find(connected.begin(), connected.end(), uuid) != connected.end();
+      },
+      files::console_user_files,
+    };
+  }
+#endif
+
   void setup(const std::string &pkey, const std::string &cert) {
     conf_intern.pkey = pkey;
     conf_intern.servercert = cert;
@@ -1768,6 +1809,10 @@ namespace nvhttp {
     https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
     https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
     https_server.resource["^/speedtest$"]["GET"] = speedtestTicket;
+#ifdef _WIN32
+    files::service_t files_service {files_host()};
+    files::serve(https_server, files_service);
+#endif
 
     https_server.config.reuse_address = true;
     https_server.config.address = net::af_to_any_address_string(address_family);
@@ -1808,6 +1853,11 @@ namespace nvhttp {
 
     ssl.join();
     tcp.join();
+
+#ifdef _WIN32
+    // Its answers go through the server, so before that is gone
+    files_service.stop();
+#endif
   }
 
   std::string request_otp(const std::string& passphrase, const std::string& deviceName) {
@@ -1825,8 +1875,10 @@ namespace nvhttp {
 
   void
   erase_all_clients() {
-    client_t client;
-    client_root = client;
+    {
+      std::lock_guard lock(client_root_mutex);
+      client_root = client_t {};
+    }
     cert_chain.clear();
     save_state();
     load_state();
@@ -1880,9 +1932,12 @@ namespace nvhttp {
     for (; it != client.named_devices.end(); ++it) {
       auto named_cert_p = *it;
       if (named_cert_p->uuid == uuid) {
-        named_cert_p->name = name;
+        {
+          std::lock_guard lock(client_root_mutex);
+          named_cert_p->name = name;
+          named_cert_p->perm = newPerm;
+        }
         named_cert_p->display_mode = display_mode;
-        named_cert_p->perm = newPerm;
         named_cert_p->do_cmds = do_cmds;
         named_cert_p->undo_cmds = undo_cmds;
         named_cert_p->enable_legacy_ordering = enable_legacy_ordering;
@@ -1899,12 +1954,15 @@ namespace nvhttp {
   bool unpair_client(const std::string_view uuid) {
     bool removed = false;
     client_t &client = client_root;
-    for (auto it = client.named_devices.begin(); it != client.named_devices.end();) {
-      if ((*it)->uuid == uuid) {
-        it = client.named_devices.erase(it);
-        removed = true;
-      } else {
-        ++it;
+    {
+      std::lock_guard lock(client_root_mutex);
+      for (auto it = client.named_devices.begin(); it != client.named_devices.end();) {
+        if ((*it)->uuid == uuid) {
+          it = client.named_devices.erase(it);
+          removed = true;
+        } else {
+          ++it;
+        }
       }
     }
 

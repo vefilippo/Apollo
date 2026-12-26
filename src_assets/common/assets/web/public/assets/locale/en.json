@@ -464,6 +464,8 @@
     "upnp_desc": "Automatically configure port forwarding for streaming over the Internet",
     "speed_test": "Speed test",
     "speed_test_desc": "Let paired devices with the View permission measure the connection to this host (Pheme's Speed Test). Uses port base + 22, TCP and UDP.",
+    "file_transfer": "File transfer",
+    "file_transfer_desc": "Let paired devices with the file permissions browse this PC and copy files to and from it while they are streaming. They can reach everything the logged-in Windows user can. Check each device's permissions on the Clients page first.",
     "vaapi_strict_rc_buffer": "Strictly enforce frame bitrate limits for H.264/HEVC on AMD GPUs",
     "vaapi_strict_rc_buffer_desc": "Enabling this option can avoid dropped frames over the network during scene changes, but video quality may be reduced during motion.",
     "virtual_sink": "Virtual Sink",

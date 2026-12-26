@@ -64,6 +64,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/speedtest.h"
         "${CMAKE_SOURCE_DIR}/src/files.cpp"
         "${CMAKE_SOURCE_DIR}/src/files.h"
+        "${CMAKE_SOURCE_DIR}/src/files_http.cpp"
+        "${CMAKE_SOURCE_DIR}/src/files_http.h"
         "${CMAKE_SOURCE_DIR}/src/cbs.cpp"
         "${CMAKE_SOURCE_DIR}/src/utility.h"
         "${CMAKE_SOURCE_DIR}/src/uuid.h"

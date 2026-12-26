@@ -31,6 +31,15 @@ const effectivePort = computed(() => +config.value?.port ?? defaultMoonlightPort
               default="true"
     ></Checkbox>
 
+    <!-- File transfer -->
+    <Checkbox v-if="platform === 'windows'"
+              class="mb-3"
+              id="file_transfer"
+              locale-prefix="config"
+              v-model="config.file_transfer"
+              default="false"
+    ></Checkbox>
+
     <!-- Address family -->
     <div class="mb-3">
       <label for="address_family" class="form-label">{{ $t('config.address_family') }}</label>

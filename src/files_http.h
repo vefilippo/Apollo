@@ -1,0 +1,162 @@
+/**
+ * @file src/files_http.h
+ * @brief The /files/v1/ requests: file transfer for paired clients that are streaming.
+ */
+#pragma once
+
+// standard includes
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+// lib includes
+#include <Simple-Web-Server/server_http.hpp>
+
+// local includes
+#include "crypto.h"
+#include "files.h"
+
+namespace files {
+  /// Upper limit for a whole request on the HTTPS server: one chunk and its headers.
+  constexpr std::size_t MAX_REQUEST = MAX_CHUNK + 1024 * 1024;
+
+  /// A paired client as it is configured right now.
+  struct client_t {
+    std::string uuid;
+    std::string name;
+    crypto::PERM perm;
+  };
+
+  /// The files of the signed-in user.
+  class user_files_t {
+  public:
+    virtual ~user_files_t() = default;
+    virtual result_t<std::vector<place_t>> places() = 0;
+    virtual result_t<listing_t> list(const std::string &path, std::uint64_t offset, std::uint64_t limit) = 0;
+    virtual result_t<stat_t> stat(const std::string &path) = 0;
+    virtual result_t<piece_t> read(const std::string &path, const std::string &tag, std::uint64_t offset, std::uint64_t length) = 0;
+    virtual result_t<sink_ptr_t> open_upload(const std::string &dir, const std::string &name, std::uint64_t size, const std::string &id) = 0;
+  };
+
+  /// What the requests need from the rest of the program. All are called from worker threads, on every request.
+  struct host_t {
+    std::function<bool()> enabled;
+    /// The client that authenticated the connection, or std::nullopt if it isn't paired any more.
+    std::function<std::optional<client_t>(const std::shared_ptr<void> &identity)> client;
+    std::function<bool(const std::string &uuid)> streaming;
+    std::function<result_t<std::unique_ptr<user_files_t>>()> user;
+  };
+
+#ifdef _WIN32
+  /// The files of the user at the console, never with elevated rights.
+  result_t<std::unique_ptr<user_files_t>> console_user_files();
+#endif
+
+  enum class route_e {
+    info,
+    places,
+    list,
+    stat,
+    read,
+    upload_start,
+    upload_chunk,
+    upload_finish,
+    upload_cancel,
+  };
+
+  struct request_t {
+    std::shared_ptr<void> identity;
+    std::string path;
+    std::string query;
+    std::string body;
+  };
+
+  struct answer_t {
+    int status = 200;
+    std::string body;
+    std::string type = "application/json";
+    bool close = false;  ///< Close the connection afterwards
+  };
+
+  /**
+   * @brief Answers the requests on its own threads, so a slow disk never holds up the web server.
+   */
+  class service_t {
+  public:
+    explicit service_t(host_t host, std::size_t threads = 4);
+    ~service_t();
+
+    /// Run a job on a worker. Dropped once the service is stopped.
+    void post(std::function<void()> job);
+
+    /// Answer one request. Blocks for as long as the disk does.
+    answer_t answer(route_e route, const request_t &request);
+
+    /// Finish what is running, drop what is waiting and discard all open uploads.
+    void stop();
+
+  private:
+    answer_t handle(route_e route, const request_t &request, const client_t &client);
+    void work();
+
+    host_t host;
+    upload_registry_t uploads;
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<std::function<void()>> jobs;
+    bool stopping = false;
+    std::vector<std::thread> workers;
+    std::thread cleaner;
+  };
+
+  struct endpoint_t {
+    const char *method;
+    const char *path;
+    route_e route;
+  };
+
+  constexpr endpoint_t ENDPOINTS[] {
+    {"GET", "^/files/v1/info$", route_e::info},
+    {"POST", "^/files/v1/places$", route_e::places},
+    {"POST", "^/files/v1/list$", route_e::list},
+    {"POST", "^/files/v1/stat$", route_e::stat},
+    {"POST", "^/files/v1/read$", route_e::read},
+    {"POST", "^/files/v1/upload/start$", route_e::upload_start},
+    {"POST", "^/files/v1/upload/chunk$", route_e::upload_chunk},
+    {"POST", "^/files/v1/upload/finish$", route_e::upload_finish},
+    {"POST", "^/files/v1/upload/cancel$", route_e::upload_cancel},
+  };
+
+  /**
+   * @brief Add the requests to a server. Call before it starts.
+   * @details The service must be stopped after the server has stopped and before it is destroyed.
+   */
+  template<class T>
+  void serve(SimpleWeb::ServerBase<T> &server, service_t &service) {
+    server.config.max_request_streambuf_size = MAX_REQUEST;
+
+    for (auto &endpoint : ENDPOINTS) {
+      server.resource[endpoint.path][endpoint.method] = [&service, route = endpoint.route](auto response, auto request) {
+        service.post([&service, route, response, request]() mutable {
+          // The server reuses the request once the response is sent, so take what is needed first
+          request_t copy {request->userp, request->path, request->query_string, std::string(request->content.size(), '\0')};
+          request->content.read(copy.body.data(), copy.body.size());
+          request.reset();
+
+          auto answer = service.answer(route, copy);
+          response->write((SimpleWeb::StatusCode) answer.status, answer.body, {{"Content-Type", answer.type}});
+          response->close_connection_after_response = answer.close;
+        });
+      };
+    }
+  }
+}  // namespace files
