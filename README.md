@@ -1,8 +1,8 @@
-# Apollo with mic passthrough
+# Apollo for opossum.play
 
 This is a Windows game-streaming host that **receives your microphone from the client**. You can play on the streaming PC from another room or another device, and use voice chat in games or talk on calls there. Your voice arrives on the host as a normal Windows microphone.
 
-It is a fork of **[Apollo](https://github.com/ClassicOldSong/Apollo)** by ClassicOldSong, itself built on Sunshine. Everything Apollo does, this build does too. It adds microphone passthrough and fixes for Windows, AMD GPUs and the installer. See [Where this build comes from](#where-this-build-comes-from).
+It is a fork of **[Apollo](https://github.com/ClassicOldSong/Apollo)** by ClassicOldSong, itself built on Sunshine. Everything Apollo does, this build does too. It adds microphone passthrough, file transfer, a speed test, and fixes for Windows, AMD GPUs and the installer. It works with [opossum.play](https://github.com/vefilippo/opossum-play) in the browser and with the Pheme apps. See [Where this build comes from](#where-this-build-comes-from).
 
 ## What this build adds
 
@@ -29,9 +29,9 @@ Upstream Artemis, Moonlight and other clients still work for video, audio and in
 
 | Platform | File | Notes |
 |---|---|---|
-| Windows 10/11 x64 | `Apollo-0.4.6-mic.N-setup.exe` from [Releases](https://github.com/vefilippo/Apollo/releases) | Needs Steam installed, which provides the Steam Streaming Microphone driver. |
+| Windows 10/11 x64 | `Apollo-for-opossum.play-X.Y-setup.exe` from [Releases](https://github.com/vefilippo/Apollo/releases) | Needs Steam installed, which provides the Steam Streaming Microphone driver. |
 
-**Coming from Apollo?** Install over it. Your configuration, apps and paired clients are kept. The version shows as `0.4.6.<commit>`.
+**Coming from Apollo?** Install over it. Your configuration, apps and paired clients are kept. Apollo itself shows the version as `0.4.6.<commit>`, where 0.4.6 is the Apollo version this build is based on; each release's notes name its commit. Releases up to `v0.4.6-mic.7` had the name "Apollo 0.4.6 + mic passthrough".
 
 ## Microphone setup
 
