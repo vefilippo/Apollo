@@ -76,10 +76,26 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
 9SVDV76xJzM36Uq7Kg3QJYTlY04WmPIdJHkCtXWf9g==
 -----END CERTIFICATE-----)";
 
+/**
+ * While a test pairs a device, neither load nor save the state file
+ */
+struct fresh_state_t {
+  bool was = config::sunshine.flags[config::flag::FRESH_STATE];
+
+  fresh_state_t() {
+    config::sunshine.flags[config::flag::FRESH_STATE] = true;
+  }
+
+  ~fresh_state_t() {
+    config::sunshine.flags[config::flag::FRESH_STATE] = was;
+  }
+};
+
 struct PairingTest: testing::TestWithParam<std::tuple<pairing_input, pairing_output>> {};
 
 TEST_P(PairingTest, Run) {
   auto [input, expected] = GetParam();
+  fresh_state_t fresh_state;
 
   boost::property_tree::ptree tree;
 
@@ -248,4 +264,49 @@ TEST(PairingTest, OutOfOrderCalls) {
   // Calling it again should fail
   getservercert(sess, tree, "test");
   ASSERT_FALSE(tree.get<int>("root.paired") == 1);
+}
+
+/**
+ * A relay between a client and Apollo swaps the client's certificate for its own, after copying the
+ * real certificate's signature bytes into it. The hash the client sends covers only those bytes, so
+ * it still matches, and the relay signs the client's secret again with its own key.
+ * Apollo must refuse a certificate that isn't signed with its own key.
+ */
+TEST(PairingTest, RefusesCertificateNotSignedWithItsOwnKey) {
+  fresh_state_t fresh_state;
+  boost::property_tree::ptree tree;
+
+  setup(PRIVATE_KEY, PUBLIC_CERT);
+
+  auto relay = crypto::gen_creds(std::string_view {"relay"}, 2048);
+  auto forged = crypto::x509(relay.x509);
+  auto real = crypto::x509(PUBLIC_CERT);
+
+  const ASN1_BIT_STRING *real_signature = nullptr;
+  X509_get0_signature(&real_signature, nullptr, real.get());
+  const ASN1_BIT_STRING *forged_signature = nullptr;
+  X509_get0_signature(&forged_signature, nullptr, forged.get());
+  ASSERT_EQ(1, ASN1_BIT_STRING_set(const_cast<ASN1_BIT_STRING *>(forged_signature), real_signature->data, real_signature->length));
+  ASSERT_EQ(crypto::signature(forged), crypto::signature(real));
+
+  pair_session_t sess {
+    .client = {.uniqueID = "1234", .cert = crypto::pem(forged), .name = "relay"},
+    .async_insert_pin = {.salt = "ff5dc6eda99339a8a0793e216c4257c4"}
+  };
+
+  getservercert(sess, tree, "5338");
+  ASSERT_EQ(1, tree.get<int>("root.paired"));
+  clientchallenge(sess, tree, util::from_hex_vec("741CD3D6890C16DA39D53BCA0893AAF0", true));
+  ASSERT_EQ(1, tree.get<int>("root.paired"));
+  serverchallengeresp(sess, tree, util::from_hex_vec("920BABAE9F7599AA1CA8EC87FB3454C91872A7D8D5127DDC176C2FDAE635CF7A", true));
+  ASSERT_EQ(1, tree.get<int>("root.paired"));
+  sess.serverchallenge = util::from_hex_vec("AAAAAAAAAAAAAAAA", true);
+
+  // The same secret the real client sent, signed again by the relay
+  std::string secret = util::from_hex_vec("000102030405060708090A0B0C0D0EFF", true);
+  auto relay_signature = crypto::sign256(crypto::pkey(relay.pkey), secret);
+  std::string pairing_secret = secret + std::string(relay_signature.begin(), relay_signature.end());
+
+  clientpairingsecret(sess, tree, pairing_secret);
+  EXPECT_EQ(0, tree.get<int>("root.paired"));
 }

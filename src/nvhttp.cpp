@@ -479,7 +479,9 @@ namespace nvhttp {
   }
 
   void remove_session(const pair_session_t &sess) {
-    map_id_sess.erase(sess.client.uniqueID);
+    // A copy: the key belongs to the session that erase destroys
+    const auto unique_id = sess.client.uniqueID;
+    map_id_sess.erase(unique_id);
   }
 
   void fail_pair(pair_session_t &sess, pt::ptree &tree, const std::string status_msg) {
@@ -608,6 +610,14 @@ namespace nvhttp {
       fail_pair(sess, tree, "Invalid client certificate");
       return;
     }
+
+    // The hash below covers only the certificate's signature bytes. Unless the certificate is signed
+    // with its own key, a relay could copy those bytes into a certificate of its own and pair itself.
+    if (X509_verify(x509.get(), X509_get0_pubkey(x509.get())) != 1) {
+      fail_pair(sess, tree, "Client certificate isn't signed with its own key");
+      return;
+    }
+
     auto x509_sign = crypto::signature(x509);
 
     std::string data;
@@ -643,9 +653,6 @@ namespace nvhttp {
       named_cert_p->enable_legacy_ordering = true;
       named_cert_p->allow_client_commands = true;
       named_cert_p->always_use_virtual_display = false;
-
-      auto it = map_id_sess.find(client.uniqueID);
-      map_id_sess.erase(it);
 
       add_authorized_client(named_cert_p);
     } else {
