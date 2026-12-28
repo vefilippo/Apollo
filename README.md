@@ -84,7 +84,7 @@ This build is the latest step in a chain of open-source projects:
 1. **[Sunshine](https://github.com/LizardByte/Sunshine)** by [LizardByte](https://github.com/LizardByte) is the base: capture, encoding, the GameStream-compatible protocol, input and the web UI.
 2. **[Apollo](https://github.com/ClassicOldSong/Apollo)** by [ClassicOldSong](https://github.com/ClassicOldSong) added the SudoVDA virtual display, per-client permissions, clipboard sync, server commands and more. **This build was forked from Apollo's `master` branch at commit `adc5c5a0` (21 May 2026).** That is after tag v0.4.8, but the project version there is still 0.4.6, which is why this build reports 0.4.6.
 3. **Microphone passthrough** comes from [logabell](https://github.com/logabell)'s Apollo pull request [#1428](https://github.com/ClassicOldSong/Apollo/pull/1428). That pull request was merged here and then hardened. logabell also wrote [moonlight-qt-mic](https://github.com/logabell/moonlight-qt-mic), the client side that Pheme's microphone capture started from.
-4. **This build** adds AES-GCM microphone encryption, the reconnect and device-recovery work, the capture fix for virtual displays, the AMD RDNA4 fix and the installer fixes.
+4. **This build** adds AES-GCM microphone encryption, the reconnect and device-recovery work, the capture fix for virtual displays, the AMD RDNA4 fix, the installer fixes and a stricter check of the client's certificate when pairing.
 
 Thanks also to the [Moonlight Team](https://github.com/moonlight-stream) for the streaming protocol and clients, and to [Nefarius](https://github.com/nefarius) for ViGEmBus.
 
